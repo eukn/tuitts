@@ -4,16 +4,24 @@ import {
   type PlaybackSpeed,
   type SynthesizeMessage,
   type SynthesizeResponse,
+  type WordTiming,
 } from "../types/messages";
 import {
   WebAudioPlayer,
   type PlaybackState,
   type VisualizerLevels,
 } from "./audio";
+import { DomHighlighter, type TimedWordRange } from "./highlighter";
 import { splitTextIntoQueueChunks } from "./splitter";
 
 const PREFETCH_AHEAD_COUNT = 2;
 const MAX_AUDIO_BUFFER_CACHE = 64;
+const WORD_GAP_HOLD_SEC = 0.06;
+
+interface CachedSentenceEntry {
+  buffer: AudioBuffer;
+  words: WordTiming[];
+}
 
 class SynthesisCancelledError extends Error {
   constructor() {
@@ -31,10 +39,11 @@ export interface QueueSnapshot {
 
 export class SentencePlaybackQueue {
   private readonly audio: WebAudioPlayer;
-  private readonly audioCache = new Map<string, AudioBuffer>();
+  private readonly highlighter = new DomHighlighter();
+  private readonly audioCache = new Map<string, CachedSentenceEntry>();
   private readonly inFlight = new Map<
     string,
-    { sessionId: number; promise: Promise<AudioBuffer> }
+    { sessionId: number; promise: Promise<CachedSentenceEntry> }
   >();
 
   private rawText = "";
@@ -42,6 +51,10 @@ export class SentencePlaybackQueue {
   private currentIndex = 0;
   private voice: string = DEFAULT_SETTINGS.voice;
   private speed: PlaybackSpeed = DEFAULT_SETTINGS.speed;
+
+  private activeTimedWords: TimedWordRange[] = [];
+  private wordCursorHint = 0;
+  private clearedNativeSelectionForSession = false;
 
   private sessionId = 0;
   private navId = 0;
@@ -69,6 +82,7 @@ export class SentencePlaybackQueue {
     this.audio = new WebAudioPlayer({
       onStateChange: (state) => this.onStateChange(state),
       onVisualizerUpdate: (levels) => this.onVisualizerUpdate(levels),
+      onPlaybackTick: (elapsed) => this.syncWordHighlightAtTime(elapsed),
     });
   }
 
@@ -99,21 +113,33 @@ export class SentencePlaybackQueue {
   }
 
   /**
-   * Loads new text into the sentence queue, cancelling any active session
-   * and resetting the cursor to sentence 0.
+   * Loads new text and its captured DOM selection Range(s) into the queue,
+   * immediately clearing any previous highlights and cancelling old prefetches.
    */
-  public setSelectionText(text: string): void {
+  public setSelectionText(
+    text: string,
+    selectionRanges?: readonly Range[]
+  ): void {
     const cleaned = text.trim();
-    this.cancelSessionOnly();
+    this.cancelSessionOnly(true);
     this.rawText = cleaned;
     this.sentences = splitTextIntoQueueChunks(cleaned);
     this.currentIndex = 0;
+    this.clearedNativeSelectionForSession = false;
+
+    const ranges =
+      selectionRanges && selectionRanges.length > 0
+        ? selectionRanges
+        : DomHighlighter.cloneLiveSelectionRanges();
+    this.highlighter.prepareSelectionMap(ranges, this.sentences);
+
     this.emitQueueSnapshot();
   }
 
   /**
    * Updates voice and/or speed. Immediately cancels in-flight prefetches for the
-   * old session; if currently active, seamlessly re-synthesizes from currentIndex.
+   * old session; if currently active, seamlessly re-synthesizes from currentIndex
+   * while preserving the mapped DOM highlight ranges.
    */
   public updateVoiceAndSpeed(
     voice: string,
@@ -130,7 +156,7 @@ export class SentencePlaybackQueue {
 
     this.voice = voice;
     this.speed = speed;
-    this.cancelSessionOnly();
+    this.cancelSessionOnly(!wasActive);
 
     if (wasActive && this.sentences.length > 0) {
       void this.playSentenceAt(this.currentIndex);
@@ -138,10 +164,10 @@ export class SentencePlaybackQueue {
   }
 
   /**
-   * Cancels all playback and aborts any in-flight foreground/prefetch requests.
+   * Stops playback, clears all CSS Custom Highlights, and aborts in-flight requests.
    */
   public stopAndCancelSession(): void {
-    this.cancelSessionOnly();
+    this.cancelSessionOnly(true);
     this.currentIndex = 0;
     this.emitQueueSnapshot();
   }
@@ -151,6 +177,7 @@ export class SentencePlaybackQueue {
       this.navId++;
       this.setLoadingCurrent(false);
       this.audio.stop();
+      this.clearActiveHighlights();
       return;
     }
 
@@ -200,13 +227,109 @@ export class SentencePlaybackQueue {
     await this.playSentenceAt(this.currentIndex + 1);
   }
 
-  private cancelSessionOnly(): void {
+  private cancelSessionOnly(clearHighlights: boolean): void {
     const previousSessionId = this.sessionId;
     this.sessionId++;
     this.navId++;
     this.setLoadingCurrent(false);
     this.audio.stop();
+    this.activeTimedWords = [];
+    this.wordCursorHint = 0;
+    if (clearHighlights) {
+      this.highlighter.clear();
+    } else {
+      this.highlighter.setActiveWord(null);
+    }
     this.abortBackgroundSession(previousSessionId);
+  }
+
+  private clearActiveHighlights(): void {
+    this.activeTimedWords = [];
+    this.wordCursorHint = 0;
+    this.highlighter.clear();
+  }
+
+  private activateSentenceHighlights(
+    sentenceIndex: number,
+    words: readonly WordTiming[]
+  ): void {
+    if (!this.clearedNativeSelectionForSession) {
+      this.clearedNativeSelectionForSession = true;
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore if selection cannot be modified
+      }
+    }
+
+    const sentRange = this.highlighter.getSentenceRange(sentenceIndex);
+    this.highlighter.setActiveSentence(sentRange);
+    this.activeTimedWords = this.highlighter.alignTimedWords(
+      sentenceIndex,
+      words
+    );
+    this.wordCursorHint = 0;
+    this.syncWordHighlightAtTime(0);
+  }
+
+  private syncWordHighlightAtTime(elapsed: number): void {
+    const list = this.activeTimedWords;
+    if (list.length === 0) {
+      this.highlighter.setActiveWord(null);
+      return;
+    }
+
+    // Fast path around wordCursorHint for O(1) 60fps lookup
+    const hint = this.wordCursorHint;
+    if (hint >= 0 && hint < list.length) {
+      const candidate = list[hint]!;
+      const nextStart = list[hint + 1]?.start ?? Infinity;
+      const holdEnd = Math.min(nextStart, candidate.end + WORD_GAP_HOLD_SEC);
+      if (candidate.start <= elapsed && elapsed < holdEnd) {
+        this.highlighter.setActiveWord(candidate.range);
+        return;
+      }
+      if (hint + 1 < list.length) {
+        const nextCandidate = list[hint + 1]!;
+        const afterNextStart = list[hint + 2]?.start ?? Infinity;
+        const nextHoldEnd = Math.min(
+          afterNextStart,
+          nextCandidate.end + WORD_GAP_HOLD_SEC
+        );
+        if (nextCandidate.start <= elapsed && elapsed < nextHoldEnd) {
+          this.wordCursorHint = hint + 1;
+          this.highlighter.setActiveWord(nextCandidate.range);
+          return;
+        }
+      }
+    }
+
+    // Binary search fallback (e.g., after pause/resume or rapid transition)
+    let lo = 0;
+    let hi = list.length - 1;
+    let foundIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const item = list[mid]!;
+      const nextStart = list[mid + 1]?.start ?? Infinity;
+      const holdEnd = Math.min(nextStart, item.end + WORD_GAP_HOLD_SEC);
+
+      if (elapsed < item.start) {
+        hi = mid - 1;
+      } else if (elapsed >= holdEnd) {
+        lo = mid + 1;
+      } else {
+        foundIdx = mid;
+        break;
+      }
+    }
+
+    if (foundIdx !== -1) {
+      this.wordCursorHint = foundIdx;
+      this.highlighter.setActiveWord(list[foundIdx]!.range);
+    } else {
+      this.highlighter.setActiveWord(null);
+    }
   }
 
   private abortBackgroundSession(targetSessionId: number): void {
@@ -230,21 +353,20 @@ export class SentencePlaybackQueue {
     return `${voice}\u0000${speed}\u0000${sentence}`;
   }
 
-  private getCachedBuffer(key: string): AudioBuffer | undefined {
+  private getCachedEntry(key: string): CachedSentenceEntry | undefined {
     const hit = this.audioCache.get(key);
     if (hit !== undefined) {
-      // Refresh LRU position
       this.audioCache.delete(key);
       this.audioCache.set(key, hit);
     }
     return hit;
   }
 
-  private setCachedBuffer(key: string, buffer: AudioBuffer): void {
+  private setCachedEntry(key: string, entry: CachedSentenceEntry): void {
     if (this.audioCache.has(key)) {
       this.audioCache.delete(key);
     }
-    this.audioCache.set(key, buffer);
+    this.audioCache.set(key, entry);
     while (this.audioCache.size > MAX_AUDIO_BUFFER_CACHE) {
       const oldestKey = this.audioCache.keys().next().value;
       if (oldestKey === undefined) {
@@ -273,10 +395,11 @@ export class SentencePlaybackQueue {
     const activeSpeed = this.speed;
     const cacheKey = this.makeCacheKey(sentence, activeVoice, activeSpeed);
 
-    const cached = this.getCachedBuffer(cacheKey);
+    const cached = this.getCachedEntry(cacheKey);
     if (cached) {
       this.setLoadingCurrent(false);
-      await this.audio.playBuffer(cached, () =>
+      this.activateSentenceHighlights(index, cached.words);
+      await this.audio.playBuffer(cached.buffer, () =>
         this.handleSentenceEnded(index, activeSession)
       );
       if (activeSession === this.sessionId && activeNav === this.navId) {
@@ -286,10 +409,13 @@ export class SentencePlaybackQueue {
     }
 
     this.audio.stop();
+    this.activeTimedWords = [];
+    this.highlighter.setActiveWord(null);
+    this.highlighter.setActiveSentence(this.highlighter.getSentenceRange(index));
     this.setLoadingCurrent(true);
 
     try {
-      const decoded = await this.fetchAndDecodeSentence(
+      const entry = await this.fetchAndDecodeSentence(
         sentence,
         activeVoice,
         activeSpeed,
@@ -301,7 +427,8 @@ export class SentencePlaybackQueue {
       }
 
       this.setLoadingCurrent(false);
-      await this.audio.playBuffer(decoded, () =>
+      this.activateSentenceHighlights(index, entry.words);
+      await this.audio.playBuffer(entry.buffer, () =>
         this.handleSentenceEnded(index, activeSession)
       );
 
@@ -313,6 +440,7 @@ export class SentencePlaybackQueue {
         return;
       }
       this.setLoadingCurrent(false);
+      this.clearActiveHighlights();
       if (err instanceof SynthesisCancelledError) {
         return;
       }
@@ -326,8 +454,7 @@ export class SentencePlaybackQueue {
 
   /**
    * Invoked synchronously inside AudioBufferSourceNode.onended.
-   * Returns true if the next sentence was already prefetched in memory and
-   * started gaplessly without dropping out of the "playing" state.
+   * Advances both audio playback and sentence/word highlights gaplessly.
    */
   private handleSentenceEnded(
     finishedIndex: number,
@@ -340,23 +467,26 @@ export class SentencePlaybackQueue {
     const nextIndex = finishedIndex + 1;
     if (nextIndex >= this.sentences.length) {
       this.currentIndex = 0;
+      this.clearActiveHighlights();
       this.emitQueueSnapshot();
       return false;
     }
 
     const nextSentence = this.sentences[nextIndex];
     if (!nextSentence) {
+      this.clearActiveHighlights();
       return false;
     }
 
     const key = this.makeCacheKey(nextSentence, this.voice, this.speed);
-    const prefetchedBuffer = this.getCachedBuffer(key);
+    const prefetched = this.getCachedEntry(key);
 
-    if (prefetchedBuffer && this.audio.isContextRunning()) {
+    if (prefetched && this.audio.isContextRunning()) {
       this.currentIndex = nextIndex;
       this.navId++;
       this.emitQueueSnapshot();
-      this.audio.playBufferImmediate(prefetchedBuffer, () =>
+      this.activateSentenceHighlights(nextIndex, prefetched.words);
+      this.audio.playBufferImmediate(prefetched.buffer, () =>
         this.handleSentenceEnded(nextIndex, expectedSession)
       );
       void this.prefetchLookahead(nextIndex, expectedSession);
@@ -367,10 +497,6 @@ export class SentencePlaybackQueue {
     return false;
   }
 
-  /**
-   * Sequentially prefetches N+1 then N+2 in the background so N+1 is always
-   * prioritized first without contending with foreground synthesis.
-   */
   private async prefetchLookahead(
     fromIndex: number,
     expectedSession: number
@@ -402,7 +528,6 @@ export class SentencePlaybackQueue {
           expectedSession
         );
       } catch {
-        // Background prefetch errors/cancellations remain silent unless sentence becomes current
         if (expectedSession !== this.sessionId) {
           return;
         }
@@ -415,13 +540,13 @@ export class SentencePlaybackQueue {
     voice: string,
     speed: PlaybackSpeed,
     expectedSession: number
-  ): Promise<AudioBuffer> {
+  ): Promise<CachedSentenceEntry> {
     if (expectedSession !== this.sessionId) {
       return Promise.reject(new SynthesisCancelledError());
     }
 
     const cacheKey = this.makeCacheKey(sentence, voice, speed);
-    const cached = this.getCachedBuffer(cacheKey);
+    const cached = this.getCachedEntry(cacheKey);
     if (cached) {
       return Promise.resolve(cached);
     }
@@ -431,7 +556,7 @@ export class SentencePlaybackQueue {
       return existing.promise;
     }
 
-    const promise = (async (): Promise<AudioBuffer> => {
+    const promise = (async (): Promise<CachedSentenceEntry> => {
       if (expectedSession !== this.sessionId) {
         throw new SynthesisCancelledError();
       }
@@ -467,20 +592,24 @@ export class SentencePlaybackQueue {
       }
 
       const buffer = await this.audio.decodeBase64Wav(response.audioBase64);
-      this.setCachedBuffer(cacheKey, buffer);
+      const entry: CachedSentenceEntry = {
+        buffer,
+        words: response.words,
+      };
+      this.setCachedEntry(cacheKey, entry);
 
       if (expectedSession !== this.sessionId) {
         throw new SynthesisCancelledError();
       }
 
-      return buffer;
+      return entry;
     })();
 
     this.inFlight.set(cacheKey, { sessionId: expectedSession, promise });
 
     void promise
       .catch(() => {
-        // Handled by caller
+        // Handled by foreground caller if applicable
       })
       .finally(() => {
         const current = this.inFlight.get(cacheKey);

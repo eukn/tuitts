@@ -8,6 +8,7 @@ import {
   type SynthesizeMessage,
   type SynthesizeResponse,
   type VoicesResponse,
+  type WordTiming,
 } from "../types/messages";
 
 const SERVER_BASE_URL = "http://127.0.0.1:8880";
@@ -35,6 +36,39 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   }
 
   return btoa(parts.join(""));
+}
+
+function parseWordTimings(raw: unknown): WordTiming[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  const out: WordTiming[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const candidate = item as {
+      word?: unknown;
+      start?: unknown;
+      end?: unknown;
+    };
+    if (
+      typeof candidate.word === "string" &&
+      candidate.word.length > 0 &&
+      typeof candidate.start === "number" &&
+      Number.isFinite(candidate.start) &&
+      typeof candidate.end === "number" &&
+      Number.isFinite(candidate.end)
+    ) {
+      out.push({
+        word: candidate.word,
+        start: candidate.start,
+        end: candidate.end,
+      });
+    }
+  }
+  return out;
 }
 
 function registerContextMenu(): void {
@@ -189,19 +223,52 @@ async function handleSynthesize(
     set.add(controller);
   }
 
+  const requestBody = JSON.stringify({
+    text: msg.text,
+    voice: msg.voice,
+    speed: msg.speed,
+  });
+
   try {
-    const response = await fetch(`${SERVER_BASE_URL}/tts`, {
+    const response = await fetch(`${SERVER_BASE_URL}/tts/timed`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        text: msg.text,
-        voice: msg.voice,
-        speed: msg.speed,
-      }),
+      body: requestBody,
       signal: controller.signal,
     });
+
+    // Graceful fallback if connected to an older server lacking /tts/timed
+    if (response.status === 404) {
+      const legacyRes = await fetch(`${SERVER_BASE_URL}/tts`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: requestBody,
+        signal: controller.signal,
+      });
+
+      if (!legacyRes.ok) {
+        return {
+          ok: false,
+          error: `TTS server error (HTTP ${legacyRes.status})`,
+        };
+      }
+
+      const wavBuffer = await legacyRes.arrayBuffer();
+      if (wavBuffer.byteLength === 0) {
+        return { ok: false, error: "Received empty audio payload from server." };
+      }
+
+      return {
+        ok: true,
+        audioBase64: arrayBufferToBase64(wavBuffer),
+        words: [],
+        mimeType: "audio/wav",
+      };
+    }
 
     if (!response.ok) {
       let detail = `TTS server error (HTTP ${response.status})`;
@@ -216,14 +283,19 @@ async function handleSynthesize(
       return { ok: false, error: detail };
     }
 
-    const wavBuffer = await response.arrayBuffer();
-    if (wavBuffer.byteLength === 0) {
+    const payload = (await response.json()) as {
+      audio_b64?: unknown;
+      words?: unknown;
+    };
+
+    if (typeof payload.audio_b64 !== "string" || payload.audio_b64.length === 0) {
       return { ok: false, error: "Received empty audio payload from server." };
     }
 
     return {
       ok: true,
-      audioBase64: arrayBufferToBase64(wavBuffer),
+      audioBase64: payload.audio_b64,
+      words: parseWordTimings(payload.words),
       mimeType: "audio/wav",
     };
   } catch (err: unknown) {

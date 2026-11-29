@@ -1,4 +1,5 @@
 import type { PlaybackState, VisualizerLevels } from "../audio";
+import { DomHighlighter } from "../highlighter";
 import { SentencePlaybackQueue, type QueueSnapshot } from "../queue";
 import {
   DEFAULT_SETTINGS,
@@ -227,7 +228,10 @@ export class FloatingPillPlayer {
     return event.composedPath().includes(this.hostEl);
   }
 
-  public stageSelectedText(text: string): void {
+  public stageSelectedText(
+    text: string,
+    selectionRanges?: readonly Range[]
+  ): void {
     const cleaned = text.trim();
     if (!cleaned) {
       return;
@@ -237,13 +241,16 @@ export class FloatingPillPlayer {
 
     if (cleaned !== this.queue.getRawText()) {
       this.clearStatus();
-      this.queue.setSelectionText(cleaned);
+      this.queue.setSelectionText(cleaned, selectionRanges);
     }
 
     this.showPill();
   }
 
-  public async readTextImmediately(text: string): Promise<void> {
+  public async readTextImmediately(
+    text: string,
+    selectionRanges?: readonly Range[]
+  ): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) {
       return;
@@ -251,7 +258,7 @@ export class FloatingPillPlayer {
 
     this.ensureMounted();
     this.clearStatus();
-    this.queue.setSelectionText(cleaned);
+    this.queue.setSelectionText(cleaned, selectionRanges);
     this.showPill();
     await this.queue.playFromStart();
   }
@@ -504,7 +511,8 @@ export class FloatingPillPlayer {
     ) {
       const liveSelection = window.getSelection()?.toString().trim();
       if (liveSelection && liveSelection !== this.queue.getRawText()) {
-        this.queue.setSelectionText(liveSelection);
+        const liveRanges = DomHighlighter.cloneLiveSelectionRanges();
+        this.queue.setSelectionText(liveSelection, liveRanges);
       }
 
       if (!this.queue.hasContent()) {

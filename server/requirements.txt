@@ -1,6 +1,6 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
-kokoro-onnx>=0.4.0
+kokoro-onnx>=0.6.0
 soundfile>=0.12.1
-numpy>=1.26.0
+numpy>=2.0.2
 pydantic>=2.0.0

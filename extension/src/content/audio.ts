@@ -39,13 +39,16 @@ export class WebAudioPlayer {
 
   private readonly onStateChange: (state: PlaybackState) => void;
   private readonly onVisualizerUpdate: (levels: VisualizerLevels) => void;
+  private readonly onPlaybackTick?: (elapsedSeconds: number) => void;
 
   constructor(options: {
     onStateChange: (state: PlaybackState) => void;
     onVisualizerUpdate: (levels: VisualizerLevels) => void;
+    onPlaybackTick?: (elapsedSeconds: number) => void;
   }) {
     this.onStateChange = options.onStateChange;
     this.onVisualizerUpdate = options.onVisualizerUpdate;
+    this.onPlaybackTick = options.onPlaybackTick;
   }
 
   public getState(): PlaybackState {
@@ -54,6 +57,16 @@ export class WebAudioPlayer {
 
   public isContextRunning(): boolean {
     return this.audioCtx !== null && this.audioCtx.state === "running";
+  }
+
+  public getElapsedSeconds(): number {
+    if (this.state === "playing" && this.audioCtx) {
+      return Math.max(0, this.audioCtx.currentTime - this.startedAt);
+    }
+    if (this.state === "paused") {
+      return this.pausedOffset;
+    }
+    return 0;
   }
 
   private ensureContext(): { ctx: AudioContext; analyser: AnalyserNode } {
@@ -202,6 +215,7 @@ export class WebAudioPlayer {
     this.startedAt = ctx.currentTime - offsetSeconds;
     source.start(0, offsetSeconds);
     this.setState("playing");
+    this.onPlaybackTick?.(offsetSeconds);
     this.startVisualizerLoop();
   }
 
@@ -238,10 +252,21 @@ export class WebAudioPlayer {
     const tick = (): void => {
       this.rafId = null;
 
-      if (this.state !== "playing" || !this.analyser || !this.freqBins) {
+      if (
+        this.state !== "playing" ||
+        !this.audioCtx ||
+        !this.analyser ||
+        !this.freqBins
+      ) {
         this.onVisualizerUpdate([...IDLE_LEVELS] as VisualizerLevels);
         return;
       }
+
+      const elapsedSeconds = Math.max(
+        0,
+        this.audioCtx.currentTime - this.startedAt
+      );
+      this.onPlaybackTick?.(elapsedSeconds);
 
       this.analyser.getByteFrequencyData(this.freqBins);
 

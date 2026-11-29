@@ -21,6 +21,12 @@ export const STORAGE_KEYS = {
   SPEED: "tuitts_speed",
 } as const;
 
+export interface WordTiming {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface TuiTTSSettings {
   voice: string;
   speed: PlaybackSpeed;
@@ -128,6 +134,7 @@ export type SynthesizeResponse =
   | {
       ok: true;
       audioBase64: string;
+      words: WordTiming[];
       mimeType: "audio/wav";
     }
   | {

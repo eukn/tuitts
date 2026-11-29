@@ -1,6 +1,11 @@
 # Reference-only unpacked CRX directory (never track)
 spechify/
 
+# Local environment configuration (keep .env.example tracked)
+.env
+server/.env
+!server/.env.example
+
 # Python virtual environments & bytecode artifacts
 server/.venv/
 .venv/

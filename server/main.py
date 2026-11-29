@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import base64
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+import os
+from typing import Any, AsyncIterator
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from tts_engine import get_tts_engine
+from tts_engine import get_tts_engine, load_server_env
+
+load_server_env()
 
 
 @asynccontextmanager
@@ -41,8 +45,12 @@ class TTSRequest(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    get_tts_engine()
-    return {"status": "ok", "model": "kokoro-82m"}
+    engine = get_tts_engine()
+    return {
+        "status": "ok",
+        "model": "kokoro-82m",
+        "phonemizer": engine.phonemizer,
+    }
 
 
 @app.get("/voices")
@@ -78,5 +86,35 @@ def synthesize_speech(payload: TTSRequest) -> Response:
     )
 
 
+@app.post("/tts/timed")
+def synthesize_speech_timed(payload: TTSRequest) -> dict[str, Any]:
+    engine = get_tts_engine()
+    try:
+        wav_bytes, words = engine.synthesize_timed(
+            text=payload.text,
+            voice=payload.voice,
+            speed=payload.speed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Timed speech synthesis failed: {exc}",
+        ) from exc
+
+    return {
+        "audio_b64": base64.b64encode(wav_bytes).decode("ascii"),
+        "words": words,
+    }
+
+
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8880, reload=False)
+    load_server_env()
+    bind_host = os.getenv("TUITTS_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = os.getenv("TUITTS_PORT", "8880").strip()
+    try:
+        bind_port = int(raw_port)
+    except ValueError:
+        bind_port = 8880
+    uvicorn.run("main:app", host=bind_host, port=bind_port, reload=False)
