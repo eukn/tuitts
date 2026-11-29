@@ -1,0 +1,17 @@
+{
+  "name": "tuitts-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Clean-room local Kokoro-82M Text-to-Speech Chrome Extension",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

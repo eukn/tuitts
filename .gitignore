@@ -1,0 +1,25 @@
+# Reference-only unpacked CRX directory (never track)
+spechify/
+
+# Python virtual environments & bytecode artifacts
+server/.venv/
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Large Kokoro TTS ONNX model weights
+server/models/*.onnx
+server/models/*.bin
+
+# Node / Chrome Extension dependencies & build output
+extension/node_modules/
+extension/dist/
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

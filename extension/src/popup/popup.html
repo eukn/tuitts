@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TuiTTS</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        width: 280px;
+        padding: 14px;
+        background-color: #1a1b26;
+        color: #c0caf5;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
+          Oxygen, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+        font-size: 13px;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 12px;
+        border-bottom: 1px solid #292e42;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 14px;
+        letter-spacing: -0.01em;
+        color: #c0caf5;
+      }
+
+      .brand svg {
+        color: #7aa2f7;
+      }
+
+      .status-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 22px;
+        padding: 0 8px;
+        background-color: #24283b;
+        border: 1px solid #292e42;
+        border-radius: 9999px;
+        font-size: 11px;
+        font-weight: 500;
+        color: #c0caf5;
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 9999px;
+        background-color: #565f89;
+      }
+
+      .status-badge[data-status="online"] {
+        border-color: #292e42;
+        color: #7aa2f7;
+      }
+
+      .status-badge[data-status="online"] .status-dot {
+        background-color: #7aa2f7;
+      }
+
+      .status-badge[data-status="offline"] {
+        border-color: #292e42;
+        color: #f7768e;
+      }
+
+      .status-badge[data-status="offline"] .status-dot {
+        background-color: #f7768e;
+      }
+
+      .icon-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        background-color: #24283b;
+        color: #c0caf5;
+        border: 1px solid #292e42;
+        border-radius: 9999px;
+        cursor: pointer;
+      }
+
+      .icon-btn:hover {
+        border-color: #7aa2f7;
+        color: #7aa2f7;
+      }
+
+      .icon-btn:active {
+        border-color: #bb9af7;
+        color: #bb9af7;
+      }
+
+      .endpoint-meta {
+        margin-top: 8px;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco,
+          Consolas, "Liberation Mono", monospace;
+        font-size: 11px;
+        color: #7aa2f7;
+        opacity: 0.85;
+      }
+
+      .field {
+        margin-top: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .field-label {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: #c0caf5;
+      }
+
+      .select-wrap {
+        position: relative;
+        display: flex;
+        align-items: center;
+      }
+
+      select {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 100%;
+        height: 32px;
+        padding: 0 28px 0 10px;
+        background-color: #24283b;
+        color: #c0caf5;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+
+      select:hover {
+        border-color: #7aa2f7;
+      }
+
+      select:focus-visible {
+        outline: 1px solid #7aa2f7;
+        outline-offset: 1px;
+      }
+
+      select option {
+        background-color: #1a1b26;
+        color: #c0caf5;
+      }
+
+      .select-chevron {
+        position: absolute;
+        right: 9px;
+        pointer-events: none;
+        color: #7aa2f7;
+        display: inline-flex;
+      }
+
+      .speed-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 6px;
+      }
+
+      .speed-option {
+        appearance: none;
+        height: 30px;
+        background-color: #24283b;
+        color: #c0caf5;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco,
+          Consolas, "Liberation Mono", monospace;
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+      }
+
+      .speed-option:hover {
+        border-color: #7aa2f7;
+        color: #7aa2f7;
+      }
+
+      .speed-option[data-active="true"] {
+        border-color: #bb9af7;
+        color: #bb9af7;
+      }
+
+      .footer-hint {
+        margin-top: 14px;
+        padding-top: 10px;
+        border-top: 1px solid #292e42;
+        font-size: 11px;
+        line-height: 1.4;
+        color: #c0caf5;
+        opacity: 0.72;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <line x1="4" y1="9" x2="4" y2="15"></line>
+          <line x1="8" y1="6" x2="8" y2="18"></line>
+          <line x1="12" y1="3" x2="12" y2="21"></line>
+          <line x1="16" y1="7" x2="16" y2="17"></line>
+          <line x1="20" y1="10" x2="20" y2="14"></line>
+        </svg>
+        <span>TuiTTS</span>
+      </div>
+
+      <div class="status-group">
+        <div id="status-badge" class="status-badge" data-status="checking">
+          <span class="status-dot"></span>
+          <span id="status-label">Checking</span>
+        </div>
+        <button
+          id="refresh-btn"
+          type="button"
+          class="icon-btn"
+          title="Re-check server connection"
+          aria-label="Re-check server connection"
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="endpoint-meta" class="endpoint-meta">127.0.0.1:8880</div>
+
+    <div class="field">
+      <label class="field-label" for="voice-select">Default Voice</label>
+      <div class="select-wrap">
+        <select id="voice-select"></select>
+        <span class="select-chevron">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </span>
+      </div>
+    </div>
+
+    <div class="field">
+      <span class="field-label">Default Speed</span>
+      <div id="speed-grid" class="speed-grid"></div>
+    </div>
+
+    <div class="footer-hint">
+      Select text on any webpage or right-click and choose
+      <strong>Read with TuiTTS</strong>.
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
