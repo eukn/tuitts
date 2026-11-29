@@ -93,6 +93,12 @@ export interface SynthesizeMessage {
   text: string;
   voice: string;
   speed: PlaybackSpeed;
+  sessionId?: number;
+}
+
+export interface AbortSynthesisMessage {
+  type: "ABORT_SYNTHESIS";
+  sessionId: number;
 }
 
 export interface HealthCheckMessage {
@@ -105,6 +111,7 @@ export interface VoicesRequestMessage {
 
 export type RuntimeRequestMessage =
   | SynthesizeMessage
+  | AbortSynthesisMessage
   | HealthCheckMessage
   | VoicesRequestMessage;
 
@@ -126,7 +133,13 @@ export type SynthesizeResponse =
   | {
       ok: false;
       error: string;
+      aborted?: boolean;
     };
+
+export interface AbortSynthesisResponse {
+  ok: true;
+  abortedCount: number;
+}
 
 export type HealthCheckResponse =
   | {

@@ -34,6 +34,8 @@ export class WebAudioPlayer {
   private startedAt = 0;
   private pausedOffset = 0;
   private rafId: number | null = null;
+  private playOpSeq = 0;
+  private onNaturalEndCallback: (() => boolean) | null = null;
 
   private readonly onStateChange: (state: PlaybackState) => void;
   private readonly onVisualizerUpdate: (levels: VisualizerLevels) => void;
@@ -50,13 +52,8 @@ export class WebAudioPlayer {
     return this.state;
   }
 
-  public hasCachedBuffer(): boolean {
-    return this.currentBuffer !== null;
-  }
-
-  public invalidateBuffer(): void {
-    this.currentBuffer = null;
-    this.pausedOffset = 0;
+  public isContextRunning(): boolean {
+    return this.audioCtx !== null && this.audioCtx.state === "running";
   }
 
   private ensureContext(): { ctx: AudioContext; analyser: AnalyserNode } {
@@ -66,7 +63,9 @@ export class WebAudioPlayer {
       this.analyser.fftSize = 128;
       this.analyser.smoothingTimeConstant = 0.72;
       this.analyser.connect(this.audioCtx.destination);
-      this.freqBins = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+      this.freqBins = new Uint8Array(
+        new ArrayBuffer(this.analyser.frequencyBinCount)
+      );
     }
 
     return {
@@ -75,35 +74,54 @@ export class WebAudioPlayer {
     };
   }
 
-  public async playBase64Wav(base64Audio: string): Promise<void> {
-    this.stopSourceOnly();
+  /**
+   * Decodes a Base64 WAV string into a reusable AudioBuffer without playing it.
+   * Safe to invoke concurrently during background sentence prefetching.
+   */
+  public async decodeBase64Wav(base64Audio: string): Promise<AudioBuffer> {
     const { ctx } = this.ensureContext();
-
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-
     const rawBuffer = base64ToArrayBuffer(base64Audio);
-    const decoded = await ctx.decodeAudioData(rawBuffer.slice(0));
-    this.currentBuffer = decoded;
+    return ctx.decodeAudioData(rawBuffer.slice(0));
+  }
+
+  /**
+   * Starts playing an already-decoded AudioBuffer synchronously when AudioContext
+   * is already running (used for zero-gap transitions between queued sentences).
+   */
+  public playBufferImmediate(
+    buffer: AudioBuffer,
+    onNaturalEnd?: () => boolean
+  ): void {
+    this.playOpSeq++;
+    this.stopSourceOnly();
+    this.currentBuffer = buffer;
     this.pausedOffset = 0;
+    this.onNaturalEndCallback = onNaturalEnd ?? null;
     this.startPlaybackFromOffset(0);
   }
 
-  public async replayCached(): Promise<boolean> {
-    if (!this.currentBuffer) {
-      return false;
-    }
-
+  /**
+   * Resumes AudioContext if needed and plays a decoded AudioBuffer from the beginning.
+   */
+  public async playBuffer(
+    buffer: AudioBuffer,
+    onNaturalEnd?: () => boolean
+  ): Promise<void> {
+    const opId = ++this.playOpSeq;
+    this.stopSourceOnly();
     const { ctx } = this.ensureContext();
+
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
+    if (opId !== this.playOpSeq) {
+      return;
+    }
 
-    this.stopSourceOnly();
+    this.currentBuffer = buffer;
     this.pausedOffset = 0;
+    this.onNaturalEndCallback = onNaturalEnd ?? null;
     this.startPlaybackFromOffset(0);
-    return true;
   }
 
   public pause(): void {
@@ -111,6 +129,7 @@ export class WebAudioPlayer {
       return;
     }
 
+    this.playOpSeq++;
     const elapsed = this.audioCtx.currentTime - this.startedAt;
     this.pausedOffset = Math.max(
       0,
@@ -126,9 +145,13 @@ export class WebAudioPlayer {
       return;
     }
 
+    const opId = ++this.playOpSeq;
     const { ctx } = this.ensureContext();
     if (ctx.state === "suspended") {
       await ctx.resume();
+    }
+    if (opId !== this.playOpSeq || !this.currentBuffer) {
+      return;
     }
 
     if (this.pausedOffset >= this.currentBuffer.duration - 0.02) {
@@ -139,7 +162,10 @@ export class WebAudioPlayer {
   }
 
   public stop(): void {
+    this.playOpSeq++;
+    this.onNaturalEndCallback = null;
     this.stopSourceOnly();
+    this.currentBuffer = null;
     this.pausedOffset = 0;
     this.setState("idle");
     this.stopVisualizerLoop();
@@ -156,9 +182,17 @@ export class WebAudioPlayer {
     source.connect(analyser);
 
     source.onended = () => {
-      if (this.sourceNode === source) {
-        this.sourceNode = null;
-        this.pausedOffset = 0;
+      if (this.sourceNode !== source) {
+        return;
+      }
+      this.sourceNode = null;
+      this.pausedOffset = 0;
+
+      const endCb = this.onNaturalEndCallback;
+      this.onNaturalEndCallback = null;
+      const seamlesslyContinued = endCb ? endCb() : false;
+
+      if (!seamlesslyContinued && this.sourceNode === null) {
         this.setState("idle");
         this.stopVisualizerLoop();
       }
@@ -197,9 +231,13 @@ export class WebAudioPlayer {
   }
 
   private startVisualizerLoop(): void {
-    this.cancelRaf();
+    if (this.rafId !== null) {
+      return;
+    }
 
     const tick = (): void => {
+      this.rafId = null;
+
       if (this.state !== "playing" || !this.analyser || !this.freqBins) {
         this.onVisualizerUpdate([...IDLE_LEVELS] as VisualizerLevels);
         return;
@@ -236,14 +274,10 @@ export class WebAudioPlayer {
   }
 
   private stopVisualizerLoop(): void {
-    this.cancelRaf();
-    this.onVisualizerUpdate([...IDLE_LEVELS] as VisualizerLevels);
-  }
-
-  private cancelRaf(): void {
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.onVisualizerUpdate([...IDLE_LEVELS] as VisualizerLevels);
   }
 }

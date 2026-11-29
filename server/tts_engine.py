@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import io
 import logging
 import re
@@ -15,6 +16,7 @@ logger = logging.getLogger("tuitts.engine")
 SERVER_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_PATH = SERVER_DIR / "models" / "kokoro-v1.0.onnx"
 DEFAULT_VOICES_PATH = SERVER_DIR / "models" / "voices-v1.0.bin"
+MAX_WAV_CACHE_ENTRIES = 64
 
 VOICE_PREFIX_TO_LANG: dict[str, str] = {
     "a": "en-us",
@@ -39,6 +41,7 @@ class TTSEngine:
         self,
         model_path: Path = DEFAULT_MODEL_PATH,
         voices_path: Path = DEFAULT_VOICES_PATH,
+        max_cache_size: int = MAX_WAV_CACHE_ENTRIES,
     ) -> None:
         if not model_path.is_file():
             raise FileNotFoundError(
@@ -55,6 +58,9 @@ class TTSEngine:
         self._kokoro = Kokoro(str(model_path), str(voices_path))
         self._voices: list[str] = sorted(self._kokoro.get_voices())
         self._lock = threading.Lock()
+        self._max_cache_size = max(0, max_cache_size)
+        self._wav_cache: OrderedDict[tuple[str, str, float], bytes] = OrderedDict()
+        self._cache_lock = threading.Lock()
         logger.info("Loaded Kokoro-82M with %d voices", len(self._voices))
 
     def get_voices(self) -> list[str]:
@@ -136,6 +142,16 @@ class TTSEngine:
                 f"Unknown voice '{selected_voice}'. Query GET /voices for valid IDs."
             )
 
+        normalized_speed = round(float(speed), 3)
+        cache_key = (cleaned, selected_voice, normalized_speed)
+
+        if self._max_cache_size > 0:
+            with self._cache_lock:
+                cached_wav = self._wav_cache.get(cache_key)
+                if cached_wav is not None:
+                    self._wav_cache.move_to_end(cache_key)
+                    return io.BytesIO(cached_wav)
+
         lang = self._resolve_lang(selected_voice)
         chunks = self._split_text(cleaned)
         if not chunks:
@@ -150,7 +166,7 @@ class TTSEngine:
                     samples, sample_rate = self._kokoro.create(
                         text=chunk,
                         voice=selected_voice,
-                        speed=float(speed),
+                        speed=normalized_speed,
                         lang=lang,
                     )
                 except Exception:
@@ -158,7 +174,7 @@ class TTSEngine:
                         samples, sample_rate = self._kokoro.create(
                             text=chunk,
                             voice=selected_voice,
-                            speed=float(speed),
+                            speed=normalized_speed,
                             lang="en-us",
                         )
                     else:
@@ -183,8 +199,16 @@ class TTSEngine:
 
         wav_buffer = io.BytesIO()
         sf.write(wav_buffer, combined, sample_rate, format="WAV", subtype="PCM_16")
-        wav_buffer.seek(0)
-        return wav_buffer
+        wav_bytes = wav_buffer.getvalue()
+
+        if self._max_cache_size > 0:
+            with self._cache_lock:
+                self._wav_cache[cache_key] = wav_bytes
+                self._wav_cache.move_to_end(cache_key)
+                while len(self._wav_cache) > self._max_cache_size:
+                    self._wav_cache.popitem(last=False)
+
+        return io.BytesIO(wav_bytes)
 
 
 _engine_singleton: TTSEngine | None = None

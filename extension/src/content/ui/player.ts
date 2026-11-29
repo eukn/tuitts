@@ -1,8 +1,5 @@
-import {
-  WebAudioPlayer,
-  type PlaybackState,
-  type VisualizerLevels,
-} from "../audio";
+import type { PlaybackState, VisualizerLevels } from "../audio";
+import { SentencePlaybackQueue, type QueueSnapshot } from "../queue";
 import {
   DEFAULT_SETTINGS,
   FALLBACK_VOICES,
@@ -13,12 +10,22 @@ import {
   nextSpeedOption,
   saveSettings,
   type PlaybackSpeed,
-  type SynthesizeMessage,
-  type SynthesizeResponse,
   type VoicesRequestMessage,
   type VoicesResponse,
 } from "../../types/messages";
 import playerStyles from "./player.css";
+
+const SVG_PREV = `
+<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <polygon points="18 5 8.5 12 18 19 18 5"></polygon>
+  <line x1="6" y1="5" x2="6" y2="19"></line>
+</svg>`;
+
+const SVG_NEXT = `
+<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <polygon points="6 5 15.5 12 6 19 6 5"></polygon>
+  <line x1="18" y1="5" x2="18" y2="19"></line>
+</svg>`;
 
 const SVG_PLAY = `
 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -57,20 +64,20 @@ export class FloatingPillPlayer {
   private readonly pillEl: HTMLDivElement;
   private readonly visualizerWrapEl: HTMLDivElement;
   private readonly barLines: SVGLineElement[] = [];
+  private readonly prevBtn: HTMLButtonElement;
   private readonly playBtn: HTMLButtonElement;
+  private readonly nextBtn: HTMLButtonElement;
   private readonly speedBtn: HTMLButtonElement;
   private readonly voiceSelect: HTMLSelectElement;
   private readonly closeBtn: HTMLButtonElement;
 
-  private readonly audio: WebAudioPlayer;
+  private readonly queue: SentencePlaybackQueue;
 
-  private currentText = "";
   private currentVoice: string = DEFAULT_SETTINGS.voice;
   private currentSpeed: PlaybackSpeed = DEFAULT_SETTINGS.speed;
   private voices: string[] = [...FALLBACK_VOICES];
 
   private isVisible = false;
-  private isLoading = false;
   private hasCustomPosition = false;
   private posX = 0;
   private posY = 0;
@@ -78,8 +85,6 @@ export class FloatingPillPlayer {
   private dragPointerId: number | null = null;
   private dragOffsetX = 0;
   private dragOffsetY = 0;
-
-  private synthRequestSeq = 0;
   private statusTimer: number | null = null;
 
   constructor() {
@@ -134,13 +139,34 @@ export class FloatingPillPlayer {
     const divider = document.createElement("div");
     divider.className = "tuitts-divider";
 
-    // 2. Play / Pause button
+    // 2. Transport cluster: Previous Sentence, Play/Pause, Next Sentence
+    const transportEl = document.createElement("div");
+    transportEl.className = "tuitts-transport";
+
+    this.prevBtn = document.createElement("button");
+    this.prevBtn.type = "button";
+    this.prevBtn.className = "tuitts-btn tuitts-btn-skip";
+    this.prevBtn.title = "Previous sentence";
+    this.prevBtn.setAttribute("aria-label", "Previous sentence");
+    this.prevBtn.disabled = true;
+    this.prevBtn.innerHTML = SVG_PREV;
+
     this.playBtn = document.createElement("button");
     this.playBtn.type = "button";
     this.playBtn.className = "tuitts-btn tuitts-btn-play";
     this.playBtn.title = "Play / Pause";
     this.playBtn.setAttribute("aria-label", "Play");
     this.playBtn.innerHTML = SVG_PLAY;
+
+    this.nextBtn = document.createElement("button");
+    this.nextBtn.type = "button";
+    this.nextBtn.className = "tuitts-btn tuitts-btn-skip";
+    this.nextBtn.title = "Next sentence";
+    this.nextBtn.setAttribute("aria-label", "Next sentence");
+    this.nextBtn.disabled = true;
+    this.nextBtn.innerHTML = SVG_NEXT;
+
+    transportEl.append(this.prevBtn, this.playBtn, this.nextBtn);
 
     // 3. Speed cycle button (1.0x, 1.25x, 1.5x, 2.0x)
     this.speedBtn = document.createElement("button");
@@ -162,8 +188,7 @@ export class FloatingPillPlayer {
     chevronEl.className = "tuitts-chevron";
     chevronEl.innerHTML = SVG_CHEVRON;
 
-    voiceWrap.appendChild(this.voiceSelect);
-    voiceWrap.appendChild(chevronEl);
+    voiceWrap.append(this.voiceSelect, chevronEl);
 
     // 5. Close button
     this.closeBtn = document.createElement("button");
@@ -176,7 +201,7 @@ export class FloatingPillPlayer {
     this.pillEl.append(
       this.visualizerWrapEl,
       divider,
-      this.playBtn,
+      transportEl,
       this.speedBtn,
       voiceWrap,
       this.closeBtn
@@ -185,9 +210,12 @@ export class FloatingPillPlayer {
     this.wrapperEl.append(this.statusEl, this.pillEl);
     this.shadow.appendChild(this.wrapperEl);
 
-    this.audio = new WebAudioPlayer({
-      onStateChange: (state) => this.updatePlayButtonUI(state),
+    this.queue = new SentencePlaybackQueue({
+      onStateChange: (state) => this.syncPlayButtonUI(state),
+      onLoadingChange: (loading) => this.syncLoadingUI(loading),
       onVisualizerUpdate: (levels) => this.renderVisualizerBars(levels),
+      onQueueUpdate: (snapshot) => this.syncSkipButtonsUI(snapshot),
+      onError: (msg) => this.showStatus(msg, "error"),
     });
 
     this.populateVoiceOptions(this.voices);
@@ -207,15 +235,9 @@ export class FloatingPillPlayer {
 
     this.ensureMounted();
 
-    // If not actively playing, stage the fresh selection ready for 1-click Play.
-    if (this.audio.getState() !== "playing" && !this.isLoading) {
-      if (cleaned !== this.currentText) {
-        this.audio.stop();
-        this.audio.invalidateBuffer();
-        this.currentText = cleaned;
-      }
-    } else if (!this.currentText) {
-      this.currentText = cleaned;
+    if (cleaned !== this.queue.getRawText()) {
+      this.clearStatus();
+      this.queue.setSelectionText(cleaned);
     }
 
     this.showPill();
@@ -228,11 +250,10 @@ export class FloatingPillPlayer {
     }
 
     this.ensureMounted();
-    this.currentText = cleaned;
-    this.audio.stop();
-    this.audio.invalidateBuffer();
+    this.clearStatus();
+    this.queue.setSelectionText(cleaned);
     this.showPill();
-    await this.synthesizeAndPlay();
+    await this.queue.playFromStart();
   }
 
   private ensureMounted(): void {
@@ -259,21 +280,18 @@ export class FloatingPillPlayer {
   }
 
   public close(): void {
-    this.synthRequestSeq++;
-    this.isLoading = false;
-    this.visualizerWrapEl.dataset.loading = "false";
-    this.audio.stop();
-    this.audio.invalidateBuffer();
+    this.queue.stopAndCancelSession();
     this.clearStatus();
     this.isVisible = false;
     this.hasCustomPosition = false;
     this.wrapperEl.dataset.hidden = "true";
-    this.updatePlayButtonUI("idle");
+    this.syncLoadingUI(false);
+    this.syncPlayButtonUI("idle");
   }
 
   private dockBottomCenter(): void {
     const rect = this.wrapperEl.getBoundingClientRect();
-    const width = rect.width || 310;
+    const width = rect.width || 370;
     const height = rect.height || 40;
     const x = Math.round((window.innerWidth - width) / 2);
     const y = Math.round(window.innerHeight - height - 24);
@@ -282,7 +300,7 @@ export class FloatingPillPlayer {
 
   private applyClampedPosition(x: number, y: number): void {
     const rect = this.wrapperEl.getBoundingClientRect();
-    const width = rect.width || 310;
+    const width = rect.width || 370;
     const height = rect.height || 40;
 
     const maxX = Math.max(
@@ -306,6 +324,7 @@ export class FloatingPillPlayer {
     this.currentVoice = settings.voice;
     this.currentSpeed = settings.speed;
     this.speedBtn.textContent = formatSpeedLabel(this.currentSpeed);
+    this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, false);
     this.populateVoiceOptions(this.voices);
     await this.refreshVoicesFromServer();
   }
@@ -321,7 +340,7 @@ export class FloatingPillPlayer {
         this.populateVoiceOptions(this.voices);
       }
     } catch {
-      // Keep fallback voices if service worker or server is temporarily unavailable
+      // Keep fallback voices when server is temporarily unreachable
     }
   }
 
@@ -342,7 +361,6 @@ export class FloatingPillPlayer {
   }
 
   private bindEvents(): void {
-    // Prevent host page selection clearing or event interference
     this.wrapperEl.addEventListener("mousedown", (e) => {
       e.stopPropagation();
     });
@@ -350,26 +368,27 @@ export class FloatingPillPlayer {
       e.stopPropagation();
     });
 
-    // Play / Pause toggle
+    this.prevBtn.addEventListener("click", () => {
+      this.clearStatus();
+      void this.queue.skipPrevious();
+    });
+
     this.playBtn.addEventListener("click", () => {
       void this.handlePlayPauseClick();
     });
 
-    // Cycle Speed (1.0x -> 1.25x -> 1.5x -> 2.0x)
+    this.nextBtn.addEventListener("click", () => {
+      this.clearStatus();
+      void this.queue.skipNext();
+    });
+
     this.speedBtn.addEventListener("click", () => {
       this.currentSpeed = nextSpeedOption(this.currentSpeed);
       this.speedBtn.textContent = formatSpeedLabel(this.currentSpeed);
       void saveSettings({ speed: this.currentSpeed });
-
-      const wasPlaying = this.audio.getState() === "playing" || this.isLoading;
-      this.audio.stop();
-      this.audio.invalidateBuffer();
-      if (wasPlaying && this.currentText) {
-        void this.synthesizeAndPlay();
-      }
+      this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, true);
     });
 
-    // Voice selector change
     this.voiceSelect.addEventListener("change", () => {
       const nextVoice = this.voiceSelect.value;
       if (!nextVoice || nextVoice === this.currentVoice) {
@@ -377,16 +396,9 @@ export class FloatingPillPlayer {
       }
       this.currentVoice = nextVoice;
       void saveSettings({ voice: this.currentVoice });
-
-      const wasPlaying = this.audio.getState() === "playing" || this.isLoading;
-      this.audio.stop();
-      this.audio.invalidateBuffer();
-      if (wasPlaying && this.currentText) {
-        void this.synthesizeAndPlay();
-      }
+      this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, true);
     });
 
-    // Close button
     this.closeBtn.addEventListener("click", () => {
       this.close();
     });
@@ -436,7 +448,6 @@ export class FloatingPillPlayer {
     this.pillEl.addEventListener("pointerup", endDrag);
     this.pillEl.addEventListener("pointercancel", endDrag);
 
-    // Keep docked / clamped inside viewport on window resize
     window.addEventListener("resize", () => {
       if (!this.isVisible) {
         return;
@@ -448,11 +459,12 @@ export class FloatingPillPlayer {
       }
     });
 
-    // Sync settings updated from the Extension Popup
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "local") {
         return;
       }
+
+      let updated = false;
       const voiceChange = changes[STORAGE_KEYS.VOICE];
       if (
         voiceChange &&
@@ -461,7 +473,7 @@ export class FloatingPillPlayer {
       ) {
         this.currentVoice = voiceChange.newValue;
         this.populateVoiceOptions(this.voices);
-        this.audio.invalidateBuffer();
+        updated = true;
       }
 
       const speedChange = changes[STORAGE_KEYS.SPEED];
@@ -472,109 +484,52 @@ export class FloatingPillPlayer {
       ) {
         this.currentSpeed = speedChange.newValue;
         this.speedBtn.textContent = formatSpeedLabel(this.currentSpeed);
-        this.audio.invalidateBuffer();
+        updated = true;
+      }
+
+      if (updated) {
+        this.queue.updateVoiceAndSpeed(
+          this.currentVoice,
+          this.currentSpeed,
+          true
+        );
       }
     });
   }
 
   private async handlePlayPauseClick(): Promise<void> {
-    if (this.isLoading) {
-      // Cancel in-flight request
-      this.synthRequestSeq++;
-      this.isLoading = false;
-      this.visualizerWrapEl.dataset.loading = "false";
-      this.updatePlayButtonUI("idle");
-      return;
-    }
+    if (
+      this.queue.getPlaybackState() === "idle" &&
+      !this.queue.isLoadingCurrentSentence()
+    ) {
+      const liveSelection = window.getSelection()?.toString().trim();
+      if (liveSelection && liveSelection !== this.queue.getRawText()) {
+        this.queue.setSelectionText(liveSelection);
+      }
 
-    const state = this.audio.getState();
-    if (state === "playing") {
-      this.audio.pause();
-      return;
-    }
-
-    if (state === "paused") {
-      await this.audio.resume();
-      return;
-    }
-
-    // Idle state: capture latest page selection if user highlighted new text
-    const liveSelection = window.getSelection()?.toString().trim();
-    if (liveSelection && liveSelection !== this.currentText) {
-      this.currentText = liveSelection;
-      this.audio.invalidateBuffer();
-    }
-
-    if (!this.currentText) {
-      this.showStatus("Select text on the page first", "info");
-      return;
-    }
-
-    if (this.audio.hasCachedBuffer()) {
-      const replayed = await this.audio.replayCached();
-      if (replayed) {
+      if (!this.queue.hasContent()) {
+        this.showStatus("Select text on the page first", "info");
         return;
       }
     }
 
-    await this.synthesizeAndPlay();
-  }
-
-  private async synthesizeAndPlay(): Promise<void> {
-    if (!this.currentText) {
-      return;
-    }
-
-    const reqId = ++this.synthRequestSeq;
-    this.isLoading = true;
     this.clearStatus();
-    this.visualizerWrapEl.dataset.loading = "true";
-    this.playBtn.innerHTML = SVG_SPINNER;
-    this.playBtn.dataset.playing = "true";
-    this.playBtn.setAttribute("aria-label", "Cancel synthesis");
+    await this.queue.togglePlayPause();
+  }
 
-    const message: SynthesizeMessage = {
-      type: "SYNTHESIZE",
-      text: this.currentText,
-      voice: this.currentVoice,
-      speed: this.currentSpeed,
-    };
-
-    try {
-      const response = (await chrome.runtime.sendMessage(message)) as
-        | SynthesizeResponse
-        | undefined;
-
-      if (reqId !== this.synthRequestSeq) {
-        return;
-      }
-
-      this.isLoading = false;
-      this.visualizerWrapEl.dataset.loading = "false";
-
-      if (!response || !response.ok) {
-        this.updatePlayButtonUI("idle");
-        this.showStatus(
-          response?.error ?? "Local TTS server offline (127.0.0.1:8880)",
-          "error"
-        );
-        return;
-      }
-
-      await this.audio.playBase64Wav(response.audioBase64);
-    } catch {
-      if (reqId !== this.synthRequestSeq) {
-        return;
-      }
-      this.isLoading = false;
-      this.visualizerWrapEl.dataset.loading = "false";
-      this.updatePlayButtonUI("idle");
-      this.showStatus("Unable to connect to TuiTTS background worker", "error");
+  private syncLoadingUI(loading: boolean): void {
+    this.visualizerWrapEl.dataset.loading = String(loading);
+    if (loading) {
+      this.playBtn.innerHTML = SVG_SPINNER;
+      this.playBtn.dataset.playing = "true";
+      this.playBtn.setAttribute("aria-label", "Cancel current sentence");
+    } else {
+      this.syncPlayButtonUI(this.queue.getPlaybackState());
     }
   }
 
-  private updatePlayButtonUI(state: PlaybackState): void {
-    if (this.isLoading) {
+  private syncPlayButtonUI(state: PlaybackState): void {
+    if (this.queue.isLoadingCurrentSentence()) {
       return;
     }
 
@@ -586,6 +541,20 @@ export class FloatingPillPlayer {
       this.playBtn.innerHTML = SVG_PLAY;
       this.playBtn.dataset.playing = "false";
       this.playBtn.setAttribute("aria-label", "Play");
+    }
+  }
+
+  private syncSkipButtonsUI(snapshot: QueueSnapshot): void {
+    this.prevBtn.disabled = !snapshot.canPrev;
+    this.nextBtn.disabled = !snapshot.canNext;
+
+    if (snapshot.total > 1) {
+      const posLabel = `(${snapshot.index + 1}/${snapshot.total})`;
+      this.prevBtn.title = `Previous sentence ${posLabel}`;
+      this.nextBtn.title = `Next sentence ${posLabel}`;
+    } else {
+      this.prevBtn.title = "Previous sentence";
+      this.nextBtn.title = "Next sentence";
     }
   }
 

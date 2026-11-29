@@ -1,5 +1,7 @@
 import {
   FALLBACK_VOICES,
+  type AbortSynthesisMessage,
+  type AbortSynthesisResponse,
   type ContextMenuReadMessage,
   type HealthCheckResponse,
   type RuntimeRequestMessage,
@@ -10,6 +12,17 @@ import {
 
 const SERVER_BASE_URL = "http://127.0.0.1:8880";
 const CONTEXT_MENU_ID = "tuitts-read-selection";
+
+// Active AbortControllers keyed by "<tabId>:<sessionId>" for instant prefetch cancellation
+const sessionControllers = new Map<string, Set<AbortController>>();
+
+function makeSessionKey(
+  sender: chrome.runtime.MessageSender,
+  sessionId: number
+): string {
+  const tabKey = sender.tab?.id !== undefined ? String(sender.tab.id) : "ext";
+  return `${tabKey}:${sessionId}`;
+}
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -64,7 +77,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   };
 
   chrome.tabs.sendMessage(tab.id, message).catch(() => {
-    // Ignore restricted pages (e.g., chrome:// or Chrome Web Store) where content scripts cannot run.
+    // Ignore restricted pages where content scripts cannot run.
   });
 });
 
@@ -138,9 +151,44 @@ async function handleGetVoices(): Promise<VoicesResponse> {
   }
 }
 
+function handleAbortSession(
+  msg: AbortSynthesisMessage,
+  sender: chrome.runtime.MessageSender
+): AbortSynthesisResponse {
+  const key = makeSessionKey(sender, msg.sessionId);
+  const controllers = sessionControllers.get(key);
+  if (!controllers) {
+    return { ok: true, abortedCount: 0 };
+  }
+
+  let abortedCount = 0;
+  for (const controller of controllers) {
+    controller.abort();
+    abortedCount++;
+  }
+  sessionControllers.delete(key);
+  return { ok: true, abortedCount };
+}
+
 async function handleSynthesize(
-  msg: SynthesizeMessage
+  msg: SynthesizeMessage,
+  sender: chrome.runtime.MessageSender
 ): Promise<SynthesizeResponse> {
+  const controller = new AbortController();
+  const sessionKey =
+    msg.sessionId !== undefined
+      ? makeSessionKey(sender, msg.sessionId)
+      : null;
+
+  if (sessionKey !== null) {
+    let set = sessionControllers.get(sessionKey);
+    if (!set) {
+      set = new Set<AbortController>();
+      sessionControllers.set(sessionKey, set);
+    }
+    set.add(controller);
+  }
+
   try {
     const response = await fetch(`${SERVER_BASE_URL}/tts`, {
       method: "POST",
@@ -152,6 +200,7 @@ async function handleSynthesize(
         voice: msg.voice,
         speed: msg.speed,
       }),
+      signal: controller.signal,
     });
 
     if (!response.ok) {
@@ -177,20 +226,44 @@ async function handleSynthesize(
       audioBase64: arrayBufferToBase64(wavBuffer),
       mimeType: "audio/wav",
     };
-  } catch {
+  } catch (err: unknown) {
+    if (
+      controller.signal.aborted ||
+      (err instanceof DOMException && err.name === "AbortError")
+    ) {
+      return {
+        ok: false,
+        error: "Synthesis cancelled",
+        aborted: true,
+      };
+    }
     return {
       ok: false,
       error: "Cannot reach TuiTTS server (127.0.0.1:8880)",
     };
+  } finally {
+    if (sessionKey !== null) {
+      const set = sessionControllers.get(sessionKey);
+      if (set) {
+        set.delete(controller);
+        if (set.size === 0) {
+          sessionControllers.delete(sessionKey);
+        }
+      }
+    }
   }
 }
 
 chrome.runtime.onMessage.addListener(
   (
     message: RuntimeRequestMessage,
-    _sender: chrome.runtime.MessageSender,
+    sender: chrome.runtime.MessageSender,
     sendResponse: (
-      response: HealthCheckResponse | VoicesResponse | SynthesizeResponse
+      response:
+        | HealthCheckResponse
+        | VoicesResponse
+        | SynthesizeResponse
+        | AbortSynthesisResponse
     ) => void
   ) => {
     if (!message || typeof message !== "object" || !("type" in message)) {
@@ -207,8 +280,12 @@ chrome.runtime.onMessage.addListener(
         return true;
 
       case "SYNTHESIZE":
-        void handleSynthesize(message).then(sendResponse);
+        void handleSynthesize(message, sender).then(sendResponse);
         return true;
+
+      case "ABORT_SYNTHESIS":
+        sendResponse(handleAbortSession(message, sender));
+        return false;
 
       default:
         return false;
