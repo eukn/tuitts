@@ -1,11 +1,14 @@
 {
   "name": "tuitts-extension",
-  "version": "1.0.0",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
-  "description": "Clean-room local Kokoro-82M Text-to-Speech Chrome Extension",
+  "description": "Clean-room local Kokoro-82M Text-to-Speech Extension for Chrome, Firefox Desktop, and Firefox Android",
   "scripts": {
-    "build": "node build.mjs",
+    "build": "node build.mjs all",
+    "build:chrome": "node build.mjs chrome",
+    "build:firefox": "node build.mjs firefox",
+    "package:firefox": "node build.mjs package-firefox",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

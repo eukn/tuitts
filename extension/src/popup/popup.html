@@ -11,12 +11,26 @@
         box-sizing: border-box;
       }
 
-      body {
+      html {
         margin: 0;
-        width: 280px;
-        padding: 14px;
+        padding: 0;
+        width: 100%;
         background-color: #1a1b26;
         color: #c0caf5;
+        overflow-x: hidden;
+        overflow-y: auto;
+      }
+
+      body {
+        margin: 0 auto;
+        width: 320px;
+        min-width: 290px;
+        padding: 14px 14px 20px;
+        background-color: #1a1b26;
+        color: #c0caf5;
+        overflow-x: hidden;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
           Oxygen, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
         font-size: 13px;
@@ -27,7 +41,8 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding-bottom: 12px;
+        gap: 8px;
+        padding-bottom: 10px;
         border-bottom: 1px solid #292e42;
       }
 
@@ -43,12 +58,14 @@
 
       .brand svg {
         color: #7aa2f7;
+        flex-shrink: 0;
       }
 
       .status-group {
         display: inline-flex;
         align-items: center;
         gap: 6px;
+        flex-shrink: 0;
       }
 
       .status-badge {
@@ -70,10 +87,10 @@
         height: 6px;
         border-radius: 9999px;
         background-color: #565f89;
+        flex-shrink: 0;
       }
 
       .status-badge[data-status="online"] {
-        border-color: #292e42;
         color: #7aa2f7;
       }
 
@@ -82,7 +99,6 @@
       }
 
       .status-badge[data-status="offline"] {
-        border-color: #292e42;
         color: #f7768e;
       }
 
@@ -95,8 +111,8 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 22px;
-        height: 22px;
+        width: 24px;
+        height: 24px;
         padding: 0;
         background-color: #24283b;
         color: #c0caf5;
@@ -116,19 +132,21 @@
       }
 
       .endpoint-meta {
-        margin-top: 8px;
+        margin-top: 7px;
         font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco,
           Consolas, "Liberation Mono", monospace;
         font-size: 11px;
         color: #7aa2f7;
-        opacity: 0.85;
+        opacity: 0.9;
+        word-break: break-all;
       }
 
       .field {
-        margin-top: 12px;
+        margin-top: 11px;
         display: flex;
         flex-direction: column;
-        gap: 6px;
+        gap: 5px;
+        width: 100%;
       }
 
       .field-label {
@@ -137,17 +155,135 @@
         color: #c0caf5;
       }
 
+      .server-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+      }
+
+      .text-input {
+        appearance: none;
+        -webkit-appearance: none;
+        display: block;
+        flex: 1 1 165px;
+        min-width: 140px;
+        width: 100%;
+        height: 34px;
+        padding: 0 10px;
+        background-color: #24283b;
+        color: #c0caf5;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco,
+          Consolas, "Liberation Mono", monospace;
+        font-size: 12px;
+      }
+
+      .text-input:hover {
+        border-color: #7aa2f7;
+      }
+
+      .text-input:focus-visible,
+      select:focus-visible,
+      .save-btn:focus-visible,
+      .action-btn:focus-visible,
+      .speed-option:focus-visible {
+        outline: 1px solid #7aa2f7;
+        outline-offset: 1px;
+      }
+
+      .save-btn {
+        appearance: none;
+        flex: 0 0 auto;
+        height: 34px;
+        padding: 0 11px;
+        background-color: #24283b;
+        color: #7aa2f7;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .save-btn:hover {
+        border-color: #7aa2f7;
+      }
+
+      .save-btn:active {
+        border-color: #bb9af7;
+        color: #bb9af7;
+      }
+
+      .action-row {
+        margin-top: 11px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        width: 100%;
+      }
+
+      .action-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 34px;
+        padding: 0 10px;
+        background-color: #24283b;
+        color: #c0caf5;
+        border: 1px solid #292e42;
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: border-color 100ms ease, color 100ms ease;
+      }
+
+      .action-btn svg {
+        color: #7aa2f7;
+        flex-shrink: 0;
+      }
+
+      .action-btn:hover {
+        border-color: #7aa2f7;
+        color: #7aa2f7;
+      }
+
+      .action-btn:active {
+        border-color: #bb9af7;
+        color: #bb9af7;
+      }
+
+      .action-feedback {
+        margin-top: 6px;
+        font-size: 11.5px;
+        color: #f7768e;
+        display: none;
+      }
+
+      .action-feedback[data-visible="true"] {
+        display: block;
+      }
+
       .select-wrap {
         position: relative;
         display: flex;
         align-items: center;
+        width: 100%;
       }
 
       select {
         appearance: none;
         -webkit-appearance: none;
         width: 100%;
-        height: 32px;
+        height: 34px;
         padding: 0 28px 0 10px;
         background-color: #24283b;
         color: #c0caf5;
@@ -160,11 +296,6 @@
 
       select:hover {
         border-color: #7aa2f7;
-      }
-
-      select:focus-visible {
-        outline: 1px solid #7aa2f7;
-        outline-offset: 1px;
       }
 
       select option {
@@ -184,11 +315,12 @@
         display: grid;
         grid-template-columns: repeat(4, 1fr);
         gap: 6px;
+        width: 100%;
       }
 
       .speed-option {
         appearance: none;
-        height: 30px;
+        height: 32px;
         background-color: #24283b;
         color: #c0caf5;
         border: 1px solid #292e42;
@@ -211,13 +343,47 @@
       }
 
       .footer-hint {
-        margin-top: 14px;
-        padding-top: 10px;
+        margin-top: 13px;
+        padding-top: 9px;
         border-top: 1px solid #292e42;
         font-size: 11px;
         line-height: 1.4;
         color: #c0caf5;
         opacity: 0.72;
+      }
+
+      /* Responsive touch sheet on Firefox Android / IronFox */
+      @media (pointer: coarse) {
+        body {
+          width: 100%;
+          max-width: 560px;
+          min-width: 280px;
+          padding: 16px 16px 28px;
+          font-size: 14px;
+        }
+
+        .status-badge {
+          height: 26px;
+          font-size: 12px;
+        }
+
+        .icon-btn {
+          width: 30px;
+          height: 30px;
+        }
+
+        .text-input,
+        .save-btn,
+        .action-btn,
+        select {
+          height: 40px;
+          font-size: 13px;
+        }
+
+        .speed-option {
+          height: 40px;
+          font-size: 13px;
+        }
       }
     </style>
   </head>
@@ -274,7 +440,67 @@
       </div>
     </header>
 
-    <div id="endpoint-meta" class="endpoint-meta">127.0.0.1:8880</div>
+    <div id="endpoint-meta" class="endpoint-meta">http://127.0.0.1:8880</div>
+
+    <!-- Placed right at the top so Server Address is immediately visible on mobile sheets -->
+    <div class="field">
+      <label class="field-label" for="server-url-input"
+        >Server Address (IP/URL)</label
+      >
+      <div class="server-row">
+        <input
+          id="server-url-input"
+          type="text"
+          inputmode="url"
+          class="text-input"
+          value="http://127.0.0.1:8880"
+          placeholder="http://100.x.y.z:8880"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+        />
+        <button id="save-server-btn" type="button" class="save-btn">
+          Save &amp; Test
+        </button>
+      </div>
+    </div>
+
+    <div class="action-row">
+      <button id="read-selection-btn" type="button" class="action-btn">
+        <svg
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polygon points="7 4.5 18.5 12 7 19.5 7 4.5"></polygon>
+        </svg>
+        <span>Read Selection</span>
+      </button>
+
+      <button id="read-page-btn" type="button" class="action-btn">
+        <svg
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4 6h16M4 12h16M4 18h10"></path>
+        </svg>
+        <span>Read Page</span>
+      </button>
+    </div>
+    <div id="action-feedback" class="action-feedback"></div>
 
     <div class="field">
       <label class="field-label" for="voice-select">Default Voice</label>
@@ -303,9 +529,35 @@
       <div id="speed-grid" class="speed-grid"></div>
     </div>
 
+    <div class="field">
+      <label class="field-label" for="code-mode-select">Code Blocks</label>
+      <div class="select-wrap">
+        <select id="code-mode-select">
+          <option value="announce">Announce ("Code snippet.")</option>
+          <option value="skip">Skip silently</option>
+          <option value="read">Read code normally</option>
+        </select>
+        <span class="select-chevron">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </span>
+      </div>
+    </div>
+
     <div class="footer-hint">
-      Select text on any webpage or right-click and choose
-      <strong>Read with TuiTTS</strong>.
+      Server URL is saved locally per device so Desktop and Mobile keep
+      independent addresses.
     </div>
 
     <script src="popup.js"></script>

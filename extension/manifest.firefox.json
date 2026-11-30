@@ -1,19 +1,35 @@
 {
   "manifest_version": 3,
   "name": "TuiTTS",
-  "version": "1.0.0",
-  "description": "Local Kokoro-82M Text-to-Speech floating mini-player.",
+  "version": "1.1.2",
+  "description": "Local Kokoro-82M Text-to-Speech floating mini-player with real-time word highlighting.",
   "permissions": [
     "activeTab",
     "storage",
     "contextMenus"
   ],
   "host_permissions": [
-    "http://127.0.0.1:8880/*"
+    "http://*/*",
+    "https://*/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  },
   "background": {
-    "service_worker": "background/sw.js",
-    "type": "module"
+    "scripts": ["sw.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "tuitts@anrix.org",
+      "strict_min_version": "140.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "140.0"
+    }
+  },
+  "options_ui": {
+    "page": "popup/popup.html",
+    "open_in_tab": true
   },
   "action": {
     "default_title": "TuiTTS",

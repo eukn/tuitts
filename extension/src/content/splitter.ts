@@ -1,6 +1,7 @@
 /**
  * Splits arbitrary webpage selections into concise, natural sentences/clauses
- * using Intl.Segmenter (with regex fallback) so sentence 0 synthesizes in <500ms.
+ * using Intl.Segmenter (with regex fallback) so sentence 0 synthesizes in <500ms,
+ * and detects high-symbol / obfuscated code segments.
  */
 
 interface SegmenterSegment {
@@ -21,13 +22,51 @@ interface IntlWithSegmenter {
 const FIRST_CHUNK_MAX_CHARS = 150;
 const STANDARD_CHUNK_MAX_CHARS = 210;
 const MIN_STANDALONE_CHARS = 10;
+const MAX_PROSE_SYMBOL_DENSITY = 0.28;
 
 const PARAGRAPH_SPLIT_RE = /\r?\n+/;
 const FALLBACK_SENTENCE_RE = /(?<=[.!?।！？]+["'”’)\]]*)\s+/;
 const CLAUSE_SPLIT_RE = /(?<=[;:—–])\s+|(?<=,)\s+/;
 const SPEAKABLE_CHAR_RE = /[\p{L}\p{N}]/u;
+const TWO_LETTER_WORD_RE = /\p{L}{2,}/u;
+const ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
+const WHITESPACE_CHAR_RE = /\s/u;
 
 let cachedSegmenter: SentenceSegmenter | null | undefined;
+
+/**
+ * Heuristic detector for unformatted code, minified JS, hashes, or symbol-heavy gibberish.
+ * Returns true when symbol density > 0.28 OR when there are no normal 2+ letter words.
+ */
+export function isHighSymbolOrGibberish(text: string): boolean {
+  let nonWsCount = 0;
+  let symbolCount = 0;
+
+  for (const ch of text) {
+    if (WHITESPACE_CHAR_RE.test(ch)) {
+      continue;
+    }
+    nonWsCount++;
+    if (!ALNUM_CHAR_RE.test(ch)) {
+      symbolCount++;
+    }
+  }
+
+  if (nonWsCount === 0) {
+    return true;
+  }
+
+  const symbolDensity = symbolCount / nonWsCount;
+  if (symbolDensity > MAX_PROSE_SYMBOL_DENSITY) {
+    return true;
+  }
+
+  if (!TWO_LETTER_WORD_RE.test(text)) {
+    return true;
+  }
+
+  return false;
+}
 
 function getSentenceSegmenter(): SentenceSegmenter | null {
   if (cachedSegmenter !== undefined) {

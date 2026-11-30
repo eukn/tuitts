@@ -1,8 +1,12 @@
-import type { WordTiming } from "../types/messages";
+import type { CodeBlockMode, WordTiming } from "../types/messages";
+import { isHighSymbolOrGibberish, splitTextIntoQueueChunks } from "./splitter";
 
 const HIGHLIGHT_STYLE_ID = "tuitts-highlight-style";
 const SENTENCE_HIGHLIGHT_NAME = "tuitts-sentence";
 const WORD_HIGHLIGHT_NAME = "tuitts-word";
+const CODE_ACTIVE_ATTR = "data-tuitts-code-active";
+const BOUNDED_LOOKAHEAD_WINDOW = 6;
+const CODE_SNIPPET_ANNOUNCEMENT = "Code snippet.";
 
 const HIGHLIGHT_CSS = `
 ::highlight(tuitts-sentence) {
@@ -11,6 +15,12 @@ const HIGHLIGHT_CSS = `
 ::highlight(tuitts-word) {
   background-color: rgba(187, 154, 247, 0.38);
   color: inherit;
+}
+[${CODE_ACTIVE_ATTR}="true"] {
+  outline: 1.5px solid rgba(122, 162, 247, 0.52) !important;
+  outline-offset: 2px !important;
+  background-color: rgba(122, 162, 247, 0.08) !important;
+  border-radius: 4px;
 }
 `;
 
@@ -40,7 +50,7 @@ interface DomTextSlice {
   vEnd: number;
 }
 
-interface DomWordToken {
+export interface DomWordToken {
   raw: string;
   norm: string;
   vStart: number;
@@ -49,15 +59,18 @@ interface DomWordToken {
   range: Range;
 }
 
-interface MappedSentence {
-  sentenceRange: Range | null;
-  words: DomWordToken[];
+export interface QueueItem {
+  text: string;
+  isSynthetic: boolean;
+  element?: Element | null;
+  sentenceRange?: Range | null;
+  domWords?: DomWordToken[];
 }
 
-export interface TimedWordRange {
+export interface TimedWordSlot {
   start: number;
   end: number;
-  range: Range;
+  range: Range | null;
 }
 
 const SKIPPED_TAGS = new Set([
@@ -68,7 +81,11 @@ const SKIPPED_TAGS = new Set([
   "TEXTAREA",
   "INPUT",
   "SELECT",
+  "SVG",
+  "CANVAS",
 ]);
+
+const WHOLE_PAGE_CHROME_TAGS = new Set(["NAV", "FOOTER", "ASIDE"]);
 
 const BLOCK_TAGS = new Set([
   "ADDRESS",
@@ -108,20 +125,33 @@ const BLOCK_TAGS = new Set([
   "UL",
 ]);
 
+const CODE_CONTAINER_SELECTOR =
+  ".CodeMirror, .monaco-editor, .hljs, .prism";
+
 const SPEAKABLE_RE = /[\p{L}\p{N}]/u;
 const LEADING_NON_WORD_RE = /^[^\p{L}\p{N}]+/u;
 const TRAILING_NON_WORD_RE = /[^\p{L}\p{N}]+$/u;
-const NORMALIZE_RE = /[^\p{L}\p{N}]+/gu;
+const ASCII_STRIP_RE = /[^a-z0-9]+/g;
+const UNICODE_STRIP_RE = /[^\p{L}\p{N}]+/gu;
 const NON_SPACE_RE = /\S+/g;
 
-function normalizeWord(word: string): string {
-  return word.toLowerCase().replace(NORMALIZE_RE, "");
+/**
+ * Normalizes word tokens for self-healing alignment:
+ * lowercases and strips [^a-z0-9] (falling back to Unicode alphanumeric for non-Latin scripts).
+ */
+export function normalizeHighlightToken(word: string): string {
+  const lower = word.toLowerCase();
+  const asciiNorm = lower.replace(ASCII_STRIP_RE, "");
+  if (asciiNorm.length > 0) {
+    return asciiNorm;
+  }
+  return lower.replace(UNICODE_STRIP_RE, "");
 }
 
 function extractNormalizedSentenceWords(sentence: string): string[] {
   const out: string[] = [];
   for (const match of sentence.matchAll(NON_SPACE_RE)) {
-    const norm = normalizeWord(match[0]);
+    const norm = normalizeHighlightToken(match[0]);
     if (norm.length > 0) {
       out.push(norm);
     }
@@ -140,14 +170,53 @@ function getNearestBlockAncestor(node: Node): Element | null {
   return null;
 }
 
-function isIgnoredTextNode(node: Text): boolean {
+function findCodeBlockAncestor(node: Text): Element | null {
+  const parent = node.parentElement;
+  if (!parent) {
+    return null;
+  }
+
+  // Prefer outermost <pre> first so <pre><code class="hljs">...</code></pre> resolves to <pre>
+  const preEl = parent.closest("pre");
+  if (preEl) {
+    return preEl;
+  }
+
+  const editorOrHighlightEl = parent.closest(CODE_CONTAINER_SELECTOR);
+  if (!editorOrHighlightEl) {
+    return null;
+  }
+
+  // Treat inline <code class="hljs">foo()</code> inside a paragraph as inline prose, not a block
+  if (
+    editorOrHighlightEl.tagName === "CODE" ||
+    editorOrHighlightEl.tagName === "SPAN"
+  ) {
+    const text = editorOrHighlightEl.textContent ?? "";
+    if (!text.includes("\n") && text.length < 100) {
+      return null;
+    }
+  }
+
+  return editorOrHighlightEl;
+}
+
+function isIgnoredTextNode(node: Text, isWholePage: boolean): boolean {
   let curr: Node | null = node.parentNode;
   while (curr) {
     if (curr instanceof HTMLElement) {
       if (
         SKIPPED_TAGS.has(curr.tagName) ||
         curr.hasAttribute("data-tuitts-host") ||
-        curr.hidden
+        curr.hidden ||
+        curr.getAttribute("aria-hidden") === "true"
+      ) {
+        return true;
+      }
+      if (
+        isWholePage &&
+        (WHOLE_PAGE_CHROME_TAGS.has(curr.tagName) ||
+          curr.getAttribute("role") === "navigation")
       ) {
         return true;
       }
@@ -159,91 +228,6 @@ function isIgnoredTextNode(node: Text): boolean {
   return false;
 }
 
-function collectTextSlicesFromRanges(
-  selectionRanges: readonly Range[]
-): { virtualText: string; slices: DomTextSlice[] } {
-  const slices: DomTextSlice[] = [];
-  const textParts: string[] = [];
-  let virtualCursor = 0;
-  let lastBlock: Element | null = null;
-  let prevEndedWithWhitespace = true;
-  const seenSliceKeys = new Set<Text>();
-
-  const pushNodeSlice = (node: Text, startOff: number, endOff: number): void => {
-    if (endOff <= startOff || isIgnoredTextNode(node)) {
-      return;
-    }
-    const content = node.data.slice(startOff, endOff);
-    if (content.length === 0) {
-      return;
-    }
-
-    const block = getNearestBlockAncestor(node);
-    if (
-      lastBlock !== null &&
-      block !== lastBlock &&
-      !prevEndedWithWhitespace &&
-      !/^\s/.test(content)
-    ) {
-      textParts.push("\n");
-      virtualCursor += 1;
-    }
-
-    const vStart = virtualCursor;
-    const vEnd = vStart + content.length;
-    slices.push({
-      node,
-      nodeStartOffset: startOff,
-      vStart,
-      vEnd,
-    });
-    textParts.push(content);
-    virtualCursor = vEnd;
-    lastBlock = block;
-    prevEndedWithWhitespace = /\s$/.test(content);
-  };
-
-  for (const range of selectionRanges) {
-    if (range.collapsed || !range.commonAncestorContainer.isConnected) {
-      continue;
-    }
-
-    const ancestor = range.commonAncestorContainer;
-    if (ancestor.nodeType === Node.TEXT_NODE) {
-      const textNode = ancestor as Text;
-      if (!seenSliceKeys.has(textNode)) {
-        seenSliceKeys.add(textNode);
-        pushNodeSlice(textNode, range.startOffset, range.endOffset);
-      }
-      continue;
-    }
-
-    const walker = document.createTreeWalker(ancestor, NodeFilter.SHOW_TEXT);
-    let current = walker.nextNode();
-    while (current) {
-      const textNode = current as Text;
-      if (!seenSliceKeys.has(textNode) && range.intersectsNode(textNode)) {
-        const startOff =
-          textNode === range.startContainer ? range.startOffset : 0;
-        const endOff =
-          textNode === range.endContainer
-            ? range.endOffset
-            : textNode.data.length;
-        if (endOff > startOff) {
-          seenSliceKeys.add(textNode);
-          pushNodeSlice(textNode, startOff, endOff);
-        }
-      }
-      current = walker.nextNode();
-    }
-  }
-
-  return {
-    virtualText: textParts.join(""),
-    slices,
-  };
-}
-
 function buildRangeFromVirtualSpan(
   slices: readonly DomTextSlice[],
   vStart: number,
@@ -253,7 +237,6 @@ function buildRangeFromVirtualSpan(
     return null;
   }
 
-  // Binary search for first slice with slice.vEnd > vStart
   let lo = 0;
   let hi = slices.length - 1;
   let startSliceIdx = -1;
@@ -268,7 +251,6 @@ function buildRangeFromVirtualSpan(
     }
   }
 
-  // Binary search for last slice with slice.vStart < vEnd
   lo = 0;
   hi = slices.length - 1;
   let endSliceIdx = -1;
@@ -312,153 +294,66 @@ function buildRangeFromVirtualSpan(
   }
 }
 
-function isRangeConnected(range: Range | null): range is Range {
-  return (
-    range !== null &&
-    range.startContainer.isConnected &&
-    range.endContainer.isConnected
-  );
-}
-
-/**
- * Non-destructive host-page sentence & word highlighter powered by the
- * native Chrome CSS Custom Highlight API (`CSS.highlights` + `Highlight`).
- */
-export class DomHighlighter {
-  private mappedSentences: MappedSentence[] = [];
-  private activeSentenceRange: Range | null = null;
-  private activeWordRange: Range | null = null;
-  private sentenceHighlight: NativeHighlight | null = null;
-  private wordHighlight: NativeHighlight | null = null;
-
-  public static cloneLiveSelectionRanges(): Range[] {
-    const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0) {
-      return [];
-    }
-
-    const cloned: Range[] = [];
-    for (let i = 0; i < selection.rangeCount; i++) {
-      const r = selection.getRangeAt(i);
-      if (!r.collapsed) {
-        cloned.push(r.cloneRange());
-      }
-    }
-    return cloned;
+function flushProseSegmentToQueueItems(
+  virtualText: string,
+  slices: readonly DomTextSlice[],
+  codeBlockMode: CodeBlockMode,
+  outputItems: QueueItem[]
+): void {
+  if (!virtualText.trim() || slices.length === 0) {
+    return;
   }
 
-  private isSupported(): boolean {
-    const cssObj = CSS as unknown as CssWithHighlights;
-    const globalObj = globalThis as unknown as GlobalWithHighlightCtor;
-    return (
-      typeof CSS !== "undefined" &&
-      Boolean(cssObj.highlights) &&
-      typeof globalObj.Highlight === "function"
-    );
+  const sentences = splitTextIntoQueueChunks(virtualText);
+  if (sentences.length === 0) {
+    return;
   }
 
-  private ensureStyleAndHighlights(): boolean {
-    if (!this.isSupported()) {
-      return false;
+  const domWords: DomWordToken[] = [];
+  for (const match of virtualText.matchAll(NON_SPACE_RE)) {
+    const raw = match[0];
+    if (!SPEAKABLE_RE.test(raw)) {
+      continue;
     }
 
-    if (!document.getElementById(HIGHLIGHT_STYLE_ID)) {
-      const styleEl = document.createElement("style");
-      styleEl.id = HIGHLIGHT_STYLE_ID;
-      styleEl.textContent = HIGHLIGHT_CSS;
-      (document.head || document.documentElement).appendChild(styleEl);
+    const rawStart = match.index ?? 0;
+    const rawEnd = rawStart + raw.length;
+    const leadTrim = raw.match(LEADING_NON_WORD_RE)?.[0].length ?? 0;
+    const trailTrim = raw.match(TRAILING_NON_WORD_RE)?.[0].length ?? 0;
+
+    const coreStart =
+      rawStart + leadTrim < rawEnd - trailTrim ? rawStart + leadTrim : rawStart;
+    const coreEnd =
+      rawEnd - trailTrim > coreStart ? rawEnd - trailTrim : rawEnd;
+
+    const norm = normalizeHighlightToken(raw);
+    if (!norm) {
+      continue;
     }
 
-    const registry = (CSS as unknown as CssWithHighlights).highlights!;
-    const HighlightCtor = (globalThis as unknown as GlobalWithHighlightCtor)
-      .Highlight!;
-
-    if (!this.sentenceHighlight) {
-      this.sentenceHighlight = new HighlightCtor();
-      this.sentenceHighlight.priority = 1;
-    }
-    if (!this.wordHighlight) {
-      this.wordHighlight = new HighlightCtor();
-      this.wordHighlight.priority = 2;
+    const wordRange = buildRangeFromVirtualSpan(slices, coreStart, coreEnd);
+    if (!wordRange) {
+      continue;
     }
 
-    registry.set(SENTENCE_HIGHLIGHT_NAME, this.sentenceHighlight);
-    registry.set(WORD_HIGHLIGHT_NAME, this.wordHighlight);
-    return true;
+    domWords.push({
+      raw,
+      norm,
+      vStart: coreStart,
+      vEnd: coreEnd,
+      rawEnd,
+      range: wordRange,
+    });
   }
 
-  /**
-   * Maps split queue sentences and all speakable words inside the captured
-   * selection Range(s) to exact, non-destructive DOM Range objects.
-   */
-  public prepareSelectionMap(
-    selectionRanges: readonly Range[],
-    sentences: readonly string[]
-  ): void {
-    this.clear();
-    this.mappedSentences = [];
+  let cursor = 0;
 
-    if (selectionRanges.length === 0 || sentences.length === 0) {
-      return;
-    }
+  for (const sentence of sentences) {
+    const expectedNorms = extractNormalizedSentenceWords(sentence);
+    let sentenceWords: DomWordToken[] = [];
+    let sentenceRange: Range | null = null;
 
-    const { virtualText, slices } = collectTextSlicesFromRanges(selectionRanges);
-    if (!virtualText || slices.length === 0) {
-      return;
-    }
-
-    const domWords: DomWordToken[] = [];
-    for (const match of virtualText.matchAll(NON_SPACE_RE)) {
-      const raw = match[0];
-      if (!SPEAKABLE_RE.test(raw)) {
-        continue;
-      }
-
-      const rawStart = match.index ?? 0;
-      const rawEnd = rawStart + raw.length;
-      const leadTrim = raw.match(LEADING_NON_WORD_RE)?.[0].length ?? 0;
-      const trailTrim = raw.match(TRAILING_NON_WORD_RE)?.[0].length ?? 0;
-
-      const coreStart =
-        rawStart + leadTrim < rawEnd - trailTrim
-          ? rawStart + leadTrim
-          : rawStart;
-      const coreEnd =
-        rawEnd - trailTrim > coreStart ? rawEnd - trailTrim : rawEnd;
-
-      const norm = normalizeWord(raw);
-      if (!norm) {
-        continue;
-      }
-
-      const wordRange = buildRangeFromVirtualSpan(slices, coreStart, coreEnd);
-      if (!wordRange) {
-        continue;
-      }
-
-      domWords.push({
-        raw,
-        norm,
-        vStart: coreStart,
-        vEnd: coreEnd,
-        rawEnd,
-        range: wordRange,
-      });
-    }
-
-    if (domWords.length === 0) {
-      return;
-    }
-
-    let cursor = 0;
-    for (const sentence of sentences) {
-      const expectedNorms = extractNormalizedSentenceWords(sentence);
-      if (expectedNorms.length === 0 || cursor >= domWords.length) {
-        this.mappedSentences.push({ sentenceRange: null, words: [] });
-        continue;
-      }
-
-      // Tolerant forward match of sentence start in case punctuation split tokens slightly differently
+    if (expectedNorms.length > 0 && cursor < domWords.length) {
       const firstNorm = expectedNorms[0]!;
       let startIdx = cursor;
       for (
@@ -489,7 +384,7 @@ export class DomHighlighter {
           continue;
         }
 
-        // Check if DOM token combines multiple sentence words (e.g., "word—by—word")
+        // Check compound DOM word
         let combinedSent = sNorm;
         let consumedSent = 1;
         while (
@@ -508,7 +403,7 @@ export class DomHighlighter {
           continue;
         }
 
-        // Check if sentence token combines multiple DOM tokens
+        // Check compound sentence word
         let combinedDom = dNorm;
         let consumedDom = 1;
         while (
@@ -527,7 +422,7 @@ export class DomHighlighter {
           continue;
         }
 
-        // Small lookahead resync
+        // Bounded sentence resync
         let synced = false;
         for (let ds = 0; ds <= 2 && !synced; ds++) {
           for (let dd = 0; dd <= 2 && !synced; dd++) {
@@ -553,8 +448,8 @@ export class DomHighlighter {
       }
 
       const endIdx = Math.max(startIdx, domIdx - 1);
-      const sentenceWords = domWords.slice(startIdx, endIdx + 1);
-      const sentenceRange =
+      sentenceWords = domWords.slice(startIdx, endIdx + 1);
+      sentenceRange =
         sentenceWords.length > 0
           ? buildRangeFromVirtualSpan(
               slices,
@@ -562,185 +457,407 @@ export class DomHighlighter {
               sentenceWords[sentenceWords.length - 1]!.rawEnd
             )
           : null;
-
-      this.mappedSentences.push({
-        sentenceRange,
-        words: sentenceWords,
-      });
-
       cursor = endIdx + 1;
     }
-  }
 
-  public getSentenceRange(sentenceIndex: number): Range | null {
-    return this.mappedSentences[sentenceIndex]?.sentenceRange ?? null;
-  }
-
-  /**
-   * Aligns kokoro-onnx word timings for `sentenceIndex` to its mapped DOM words,
-   * tolerating punctuation, hyphenation, and compound-word differences.
-   */
-  public alignTimedWords(
-    sentenceIndex: number,
-    timings: readonly WordTiming[]
-  ): TimedWordRange[] {
-    const mapped = this.mappedSentences[sentenceIndex];
-    if (!mapped || mapped.words.length === 0 || timings.length === 0) {
-      return [];
+    // Apply symbol-density / gibberish filter when codeBlockMode !== "read"
+    if (codeBlockMode !== "read" && isHighSymbolOrGibberish(sentence)) {
+      if (codeBlockMode === "announce") {
+        const blockEl = sentenceRange
+          ? getNearestBlockAncestor(sentenceRange.startContainer)
+          : null;
+        const prev = outputItems[outputItems.length - 1];
+        if (!prev || !prev.isSynthetic || prev.element !== blockEl) {
+          outputItems.push({
+            text: CODE_SNIPPET_ANNOUNCEMENT,
+            isSynthetic: true,
+            element: blockEl,
+          });
+        }
+      }
+      continue;
     }
 
-    const domWords = mapped.words;
-    const timedNorms = timings.map((t) => normalizeWord(t.word));
+    outputItems.push({
+      text: sentence,
+      isSynthetic: false,
+      sentenceRange,
+      domWords: sentenceWords,
+    });
+  }
+}
 
-    // Fast exact 1-to-1 path
-    if (
-      timings.length === domWords.length &&
-      timedNorms.every((tn, idx) => tn === domWords[idx]!.norm)
-    ) {
-      return timings.map((t, idx) => ({
-        start: t.start,
-        end: t.end,
-        range: domWords[idx]!.range,
-      }));
+/**
+ * Extracts QueueItem[] from DOM Range(s), handling <pre> / code containers once
+ * via `seenCodeBlocks` and filtering high-symbol gibberish according to `codeBlockMode`.
+ */
+export function buildQueueItemsFromDom(options: {
+  fallbackText: string;
+  selectionRanges: readonly Range[];
+  codeBlockMode: CodeBlockMode;
+  isWholePage?: boolean;
+}): QueueItem[] {
+  const {
+    fallbackText,
+    selectionRanges,
+    codeBlockMode,
+    isWholePage = false,
+  } = options;
+
+  const items: QueueItem[] = [];
+  const seenCodeBlocks = new Set<Element>();
+  const seenTextNodes = new Set<Text>();
+
+  let currentSlices: DomTextSlice[] = [];
+  let textParts: string[] = [];
+  let virtualCursor = 0;
+  let lastBlock: Element | null = null;
+  let prevEndedWithWhitespace = true;
+
+  const flushCurrentProse = (): void => {
+    if (currentSlices.length > 0) {
+      flushProseSegmentToQueueItems(
+        textParts.join(""),
+        currentSlices,
+        codeBlockMode,
+        items
+      );
+      currentSlices = [];
+      textParts = [];
+      virtualCursor = 0;
+      lastBlock = null;
+      prevEndedWithWhitespace = true;
+    }
+  };
+
+  const handleTextSlice = (
+    node: Text,
+    startOff: number,
+    endOff: number
+  ): void => {
+    if (endOff <= startOff || isIgnoredTextNode(node, isWholePage)) {
+      return;
     }
 
-    const aligned: TimedWordRange[] = [];
-    let ti = 0;
-    let di = 0;
-
-    while (ti < timings.length && di < domWords.length) {
-      const tItem = timings[ti]!;
-      const tNorm = timedNorms[ti]!;
-      const dWord = domWords[di]!;
-      const dNorm = dWord.norm;
-
-      if (!tNorm) {
-        ti++;
-        continue;
-      }
-
-      if (tNorm === dNorm) {
-        aligned.push({
-          start: tItem.start,
-          end: tItem.end,
-          range: dWord.range,
-        });
-        ti++;
-        di++;
-        continue;
-      }
-
-      // Case 1: One DOM word corresponds to multiple timed words (e.g., "word—by—word")
-      let concatTimed = tNorm;
-      let countTimed = 1;
-      while (
-        concatTimed.length < dNorm.length &&
-        ti + countTimed < timings.length
-      ) {
-        concatTimed += timedNorms[ti + countTimed]!;
-        countTimed++;
-        if (concatTimed === dNorm) {
-          break;
-        }
-      }
-      if (concatTimed === dNorm) {
-        const lastTimed = timings[ti + countTimed - 1]!;
-        aligned.push({
-          start: tItem.start,
-          end: lastTimed.end,
-          range: dWord.range,
-        });
-        ti += countTimed;
-        di++;
-        continue;
-      }
-
-      // Case 2: One timed word spans multiple DOM tokens (e.g., split across punctuation)
-      let concatDom = dNorm;
-      let countDom = 1;
-      while (
-        concatDom.length < tNorm.length &&
-        di + countDom < domWords.length
-      ) {
-        concatDom += domWords[di + countDom]!.norm;
-        countDom++;
-        if (concatDom === tNorm) {
-          break;
-        }
-      }
-      if (concatDom === tNorm) {
-        const lastDom = domWords[di + countDom - 1]!;
-        let mergedRange = dWord.range;
-        try {
-          const r = document.createRange();
-          r.setStart(dWord.range.startContainer, dWord.range.startOffset);
-          r.setEnd(lastDom.range.endContainer, lastDom.range.endOffset);
-          mergedRange = r;
-        } catch {
-          // Keep first token's range on error
-        }
-        aligned.push({
-          start: tItem.start,
-          end: tItem.end,
-          range: mergedRange,
-        });
-        ti++;
-        di += countDom;
-        continue;
-      }
-
-      // Case 3: Lookahead resync within a 4-token window
-      let bestDt = -1;
-      let bestDd = -1;
-      let bestCost = 99;
-      for (let dt = 0; dt <= 4; dt++) {
-        for (let dd = 0; dd <= 4; dd++) {
-          if (dt === 0 && dd === 0) {
-            continue;
-          }
+    if (codeBlockMode !== "read") {
+      const codeBlockEl = findCodeBlockAncestor(node);
+      if (codeBlockEl) {
+        flushCurrentProse();
+        if (!seenCodeBlocks.has(codeBlockEl)) {
+          seenCodeBlocks.add(codeBlockEl);
           if (
-            ti + dt < timings.length &&
-            di + dd < domWords.length &&
-            timedNorms[ti + dt] === domWords[di + dd]!.norm &&
-            dt + dd < bestCost
+            codeBlockMode === "announce" &&
+            (codeBlockEl.textContent?.trim().length ?? 0) > 0
           ) {
-            bestDt = dt;
-            bestDd = dd;
-            bestCost = dt + dd;
-          }
-        }
-      }
-
-      if (bestDt !== -1 && bestDd !== -1) {
-        const steps = Math.max(bestDt, bestDd);
-        for (let s = 0; s < steps; s++) {
-          const subTi = bestDt > 0 ? ti + Math.min(s, bestDt - 1) : -1;
-          const subDi = bestDd > 0 ? di + Math.min(s, bestDd - 1) : -1;
-          if (subTi >= ti && subTi < ti + bestDt && subDi >= di && subDi < di + bestDd) {
-            const subT = timings[subTi]!;
-            aligned.push({
-              start: subT.start,
-              end: subT.end,
-              range: domWords[subDi]!.range,
+            items.push({
+              text: CODE_SNIPPET_ANNOUNCEMENT,
+              isSynthetic: true,
+              element: codeBlockEl,
             });
           }
         }
-        ti += bestDt;
-        di += bestDd;
-        continue;
+        return;
       }
-
-      // Fallback 1-to-1 step
-      aligned.push({
-        start: tItem.start,
-        end: tItem.end,
-        range: dWord.range,
-      });
-      ti++;
-      di++;
     }
 
-    return aligned;
+    const content = node.data.slice(startOff, endOff);
+    if (content.length === 0) {
+      return;
+    }
+
+    const block = getNearestBlockAncestor(node);
+    if (
+      lastBlock !== null &&
+      block !== lastBlock &&
+      !prevEndedWithWhitespace &&
+      !/^\s/.test(content)
+    ) {
+      textParts.push("\n");
+      virtualCursor += 1;
+    }
+
+    const vStart = virtualCursor;
+    const vEnd = vStart + content.length;
+    currentSlices.push({
+      node,
+      nodeStartOffset: startOff,
+      vStart,
+      vEnd,
+    });
+    textParts.push(content);
+    virtualCursor = vEnd;
+    lastBlock = block;
+    prevEndedWithWhitespace = /\s$/.test(content);
+  };
+
+  for (const range of selectionRanges) {
+    if (range.collapsed || !range.commonAncestorContainer.isConnected) {
+      continue;
+    }
+
+    const ancestor = range.commonAncestorContainer;
+    if (ancestor.nodeType === Node.TEXT_NODE) {
+      const textNode = ancestor as Text;
+      if (!seenTextNodes.has(textNode)) {
+        seenTextNodes.add(textNode);
+        handleTextSlice(textNode, range.startOffset, range.endOffset);
+      }
+      continue;
+    }
+
+    const walker = document.createTreeWalker(ancestor, NodeFilter.SHOW_TEXT);
+    let current = walker.nextNode();
+    while (current) {
+      const textNode = current as Text;
+      if (!seenTextNodes.has(textNode) && range.intersectsNode(textNode)) {
+        const startOff =
+          textNode === range.startContainer ? range.startOffset : 0;
+        const endOff =
+          textNode === range.endContainer
+            ? range.endOffset
+            : textNode.data.length;
+        if (endOff > startOff) {
+          seenTextNodes.add(textNode);
+          handleTextSlice(textNode, startOff, endOff);
+        }
+      }
+      current = walker.nextNode();
+    }
+  }
+
+  flushCurrentProse();
+
+  if (items.length > 0) {
+    return items;
+  }
+
+  // Plain-text fallback when live DOM selection ranges were unavailable
+  const fallbackChunks = splitTextIntoQueueChunks(fallbackText);
+  for (const chunk of fallbackChunks) {
+    if (codeBlockMode !== "read" && isHighSymbolOrGibberish(chunk)) {
+      if (codeBlockMode === "announce") {
+        const prev = items[items.length - 1];
+        if (!prev || !prev.isSynthetic) {
+          items.push({
+            text: CODE_SNIPPET_ANNOUNCEMENT,
+            isSynthetic: true,
+          });
+        }
+      }
+      continue;
+    }
+    items.push({
+      text: chunk,
+      isSynthetic: false,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Self-healing bounded-lookahead word-to-DOM alignment for a single sentence:
+ * - Resets `domCursor = 0` per sentence so mismatches never cascade.
+ * - Searches [domCursor .. domCursor + 6] for an exact, prefix, or substring match.
+ * - On miss, holds `domCursor` steady and emits `range: null` (clearing word highlight
+ *   momentarily while preserving sentence highlight until the next normal word).
+ */
+export function alignSentenceWordsSelfHealing(
+  domWords: readonly DomWordToken[],
+  timings: readonly WordTiming[]
+): TimedWordSlot[] {
+  if (domWords.length === 0 || timings.length === 0) {
+    return [];
+  }
+
+  const slots: TimedWordSlot[] = [];
+  let domCursor = 0;
+
+  for (let tIdx = 0; tIdx < timings.length; tIdx++) {
+    const tItem = timings[tIdx]!;
+    const tNorm = normalizeHighlightToken(tItem.word);
+
+    if (!tNorm || domCursor >= domWords.length) {
+      slots.push({ start: tItem.start, end: tItem.end, range: null });
+      continue;
+    }
+
+    const searchEnd = Math.min(
+      domWords.length - 1,
+      domCursor + BOUNDED_LOOKAHEAD_WINDOW
+    );
+
+    let matchedIdx = -1;
+
+    // 1. Prefer exact normalized match within [domCursor .. domCursor + 6]
+    for (let i = domCursor; i <= searchEnd; i++) {
+      if (domWords[i]!.norm === tNorm) {
+        matchedIdx = i;
+        break;
+      }
+    }
+
+    // 2. Prefix or substring match within [domCursor .. domCursor + 6]
+    if (matchedIdx === -1) {
+      for (let i = domCursor; i <= searchEnd; i++) {
+        const dNorm = domWords[i]!.norm;
+        const minLen = Math.min(dNorm.length, tNorm.length);
+        const isPrefixMatch =
+          minLen >= 2 &&
+          (dNorm.startsWith(tNorm) || tNorm.startsWith(dNorm));
+        const isSubstringMatch =
+          (tNorm.length >= 3 && dNorm.includes(tNorm)) ||
+          (dNorm.length >= 3 && tNorm.includes(dNorm));
+
+        if (isPrefixMatch || isSubstringMatch) {
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx !== -1) {
+      const matchedDom = domWords[matchedIdx]!;
+      slots.push({
+        start: tItem.start,
+        end: tItem.end,
+        range: matchedDom.range,
+      });
+
+      // If a single compound DOM word (e.g. "word-by-word") contains the next timed subword too,
+      // hold cursor at `matchedIdx` for that subword before advancing to `matchedIdx + 1`.
+      const nextRaw = timings[tIdx + 1]?.word;
+      const nextNorm = nextRaw ? normalizeHighlightToken(nextRaw) : "";
+      const nextDomNorm = domWords[matchedIdx + 1]?.norm ?? "";
+      if (
+        nextNorm.length >= 2 &&
+        matchedDom.norm !== tNorm &&
+        matchedDom.norm.includes(nextNorm) &&
+        nextDomNorm !== nextNorm
+      ) {
+        domCursor = matchedIdx;
+      } else {
+        domCursor = matchedIdx + 1;
+      }
+    } else {
+      // Hold domCursor steady and momentarily clear word highlight
+      slots.push({
+        start: tItem.start,
+        end: tItem.end,
+        range: null,
+      });
+    }
+  }
+
+  return slots;
+}
+
+function isRangeConnected(range: Range | null): range is Range {
+  return (
+    range !== null &&
+    range.startContainer.isConnected &&
+    range.endContainer.isConnected
+  );
+}
+
+/**
+ * Non-destructive host-page sentence, word, and code-block highlighter powered
+ * by the CSS Custom Highlight API (`CSS.highlights` + `Highlight`).
+ */
+export class DomHighlighter {
+  private activeSentenceRange: Range | null = null;
+  private activeWordRange: Range | null = null;
+  private activeCodeElement: Element | null = null;
+  private sentenceHighlight: NativeHighlight | null = null;
+  private wordHighlight: NativeHighlight | null = null;
+
+  public static cloneLiveSelectionRanges(): Range[] {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) {
+      return [];
+    }
+
+    const cloned: Range[] = [];
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const r = selection.getRangeAt(i);
+      if (!r.collapsed) {
+        cloned.push(r.cloneRange());
+      }
+    }
+    return cloned;
+  }
+
+  public static buildReadablePageRange(): { text: string; ranges: Range[] } {
+    const root =
+      document.querySelector("article, [role='main'], main") ?? document.body;
+    if (!root) {
+      return { text: "", ranges: [] };
+    }
+
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    const text = root.textContent?.trim() ?? "";
+    return { text, ranges: [range] };
+  }
+
+  private isHighlightApiSupported(): boolean {
+    const cssObj = CSS as unknown as CssWithHighlights;
+    const globalObj = globalThis as unknown as GlobalWithHighlightCtor;
+    return (
+      typeof CSS !== "undefined" &&
+      Boolean(cssObj.highlights) &&
+      typeof globalObj.Highlight === "function"
+    );
+  }
+
+  private ensureStyleInjected(): void {
+    if (!document.getElementById(HIGHLIGHT_STYLE_ID)) {
+      const styleEl = document.createElement("style");
+      styleEl.id = HIGHLIGHT_STYLE_ID;
+      styleEl.textContent = HIGHLIGHT_CSS;
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+  }
+
+  private ensureHighlights(): boolean {
+    this.ensureStyleInjected();
+    if (!this.isHighlightApiSupported()) {
+      return false;
+    }
+
+    const registry = (CSS as unknown as CssWithHighlights).highlights!;
+    const HighlightCtor = (globalThis as unknown as GlobalWithHighlightCtor)
+      .Highlight!;
+
+    if (!this.sentenceHighlight) {
+      this.sentenceHighlight = new HighlightCtor();
+      this.sentenceHighlight.priority = 1;
+    }
+    if (!this.wordHighlight) {
+      this.wordHighlight = new HighlightCtor();
+      this.wordHighlight.priority = 2;
+    }
+
+    registry.set(SENTENCE_HIGHLIGHT_NAME, this.sentenceHighlight);
+    registry.set(WORD_HIGHLIGHT_NAME, this.wordHighlight);
+    return true;
+  }
+
+  public setActiveCodeBlock(element: Element | null): void {
+    if (this.activeCodeElement === element) {
+      return;
+    }
+
+    if (this.activeCodeElement) {
+      this.activeCodeElement.removeAttribute(CODE_ACTIVE_ATTR);
+      this.activeCodeElement = null;
+    }
+
+    if (element && element.isConnected) {
+      this.ensureStyleInjected();
+      element.setAttribute(CODE_ACTIVE_ATTR, "true");
+      this.activeCodeElement = element;
+    }
   }
 
   public setActiveSentence(range: Range | null): void {
@@ -749,7 +866,7 @@ export class DomHighlighter {
     }
     this.activeSentenceRange = range;
 
-    if (!this.ensureStyleAndHighlights() || !this.sentenceHighlight) {
+    if (!this.ensureHighlights() || !this.sentenceHighlight) {
       return;
     }
 
@@ -765,7 +882,7 @@ export class DomHighlighter {
     }
     this.activeWordRange = range;
 
-    if (!this.ensureStyleAndHighlights() || !this.wordHighlight) {
+    if (!this.ensureHighlights() || !this.wordHighlight) {
       return;
     }
 
@@ -778,8 +895,9 @@ export class DomHighlighter {
   public clear(): void {
     this.activeSentenceRange = null;
     this.activeWordRange = null;
+    this.setActiveCodeBlock(null);
 
-    if (!this.isSupported()) {
+    if (!this.isHighlightApiSupported()) {
       return;
     }
 

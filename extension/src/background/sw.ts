@@ -1,21 +1,62 @@
 import {
+  DEFAULT_SERVER_URL,
   FALLBACK_VOICES,
+  STORAGE_KEYS,
+  isValidServerUrl,
+  normalizeServerUrl,
   type AbortSynthesisMessage,
   type AbortSynthesisResponse,
   type ContextMenuReadMessage,
+  type HealthCheckMessage,
   type HealthCheckResponse,
   type RuntimeRequestMessage,
   type SynthesizeMessage,
   type SynthesizeResponse,
+  type VoicesRequestMessage,
   type VoicesResponse,
   type WordTiming,
 } from "../types/messages";
+import { addRuntimeMessageListener, ext } from "../utils/ext";
 
-const SERVER_BASE_URL = "http://127.0.0.1:8880";
 const CONTEXT_MENU_ID = "tuitts-read-selection";
 
 // Active AbortControllers keyed by "<tabId>:<sessionId>" for instant prefetch cancellation
 const sessionControllers = new Map<string, Set<AbortController>>();
+
+let cachedServerUrl: string | null = null;
+
+async function resolveServerUrl(overrideUrl?: string): Promise<string> {
+  if (typeof overrideUrl === "string" && overrideUrl.trim().length > 0) {
+    return normalizeServerUrl(overrideUrl);
+  }
+  if (cachedServerUrl !== null) {
+    return cachedServerUrl;
+  }
+  try {
+    const stored = await ext.storage.local.get([STORAGE_KEYS.SERVER_URL]);
+    const raw = stored[STORAGE_KEYS.SERVER_URL];
+    cachedServerUrl =
+      typeof raw === "string" && raw.trim().length > 0
+        ? normalizeServerUrl(raw)
+        : DEFAULT_SERVER_URL;
+    return cachedServerUrl;
+  } catch {
+    return DEFAULT_SERVER_URL;
+  }
+}
+
+ext.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") {
+    return;
+  }
+  const urlChange = changes[STORAGE_KEYS.SERVER_URL];
+  if (urlChange) {
+    cachedServerUrl =
+      typeof urlChange.newValue === "string" && urlChange.newValue.trim().length > 0
+        ? normalizeServerUrl(urlChange.newValue)
+        : DEFAULT_SERVER_URL;
+  }
+});
 
 function makeSessionKey(
   sender: chrome.runtime.MessageSender,
@@ -72,87 +113,140 @@ function parseWordTimings(raw: unknown): WordTiming[] {
 }
 
 function registerContextMenu(): void {
-  chrome.contextMenus.removeAll(() => {
-    void chrome.runtime.lastError;
-    chrome.contextMenus.create(
-      {
-        id: CONTEXT_MENU_ID,
-        title: "Read with TuiTTS",
-        contexts: ["selection"],
-      },
-      () => {
-        void chrome.runtime.lastError;
-      }
-    );
+  // Firefox for Android (IronFox) does not expose ext.contextMenus
+  if (!ext.contextMenus) {
+    return;
+  }
+
+  try {
+    ext.contextMenus.removeAll(() => {
+      void ext.runtime.lastError;
+      ext.contextMenus.create(
+        {
+          id: CONTEXT_MENU_ID,
+          title: "Read with TuiTTS",
+          contexts: ["selection"],
+        },
+        () => {
+          void ext.runtime.lastError;
+        }
+      );
+    });
+  } catch {
+    // Ignore on platforms without contextMenus support
+  }
+}
+
+ext.runtime.onInstalled.addListener(() => {
+  registerContextMenu();
+});
+
+ext.runtime.onStartup.addListener(() => {
+  registerContextMenu();
+});
+
+if (ext.contextMenus?.onClicked) {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.id) {
+      return;
+    }
+
+    const selectedText = info.selectionText?.trim();
+    if (!selectedText) {
+      return;
+    }
+
+    const message: ContextMenuReadMessage = {
+      type: "CONTEXT_MENU_READ",
+      text: selectedText,
+    };
+
+    Promise.resolve(ext.tabs.sendMessage(tab.id, message)).catch(() => {
+      // Ignore restricted pages where content scripts cannot run.
+    });
   });
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  registerContextMenu();
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  registerContextMenu();
-});
-
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.id) {
-    return;
-  }
-
-  const selectedText = info.selectionText?.trim();
-  if (!selectedText) {
-    return;
-  }
-
-  const message: ContextMenuReadMessage = {
-    type: "CONTEXT_MENU_READ",
-    text: selectedText,
-  };
-
-  chrome.tabs.sendMessage(tab.id, message).catch(() => {
-    // Ignore restricted pages where content scripts cannot run.
+function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
+    globalThis.clearTimeout(timer);
   });
-});
+}
 
-async function handleHealthCheck(): Promise<HealthCheckResponse> {
+async function handleHealthCheck(
+  msg: HealthCheckMessage
+): Promise<HealthCheckResponse> {
+  const baseUrl = await resolveServerUrl(msg.serverUrl);
+  if (!isValidServerUrl(baseUrl)) {
+    return {
+      ok: false,
+      error: "Invalid server URL",
+      serverUrl: baseUrl,
+    };
+  }
+
   try {
-    const response = await fetch(`${SERVER_BASE_URL}/health`, {
-      method: "GET",
-      signal: AbortSignal.timeout(2500),
-    });
+    const response = await fetchWithTimeout(
+      `${baseUrl}/health`,
+      { method: "GET" },
+      4000
+    );
 
     if (!response.ok) {
       return {
         ok: false,
-        error: `Server responded with HTTP ${response.status}`,
+        error: `HTTP ${response.status}`,
+        serverUrl: baseUrl,
       };
     }
 
     const data = (await response.json()) as {
       status?: unknown;
       model?: unknown;
+      phonemizer?: unknown;
     };
 
     return {
       ok: true,
       status: typeof data.status === "string" ? data.status : "ok",
       model: typeof data.model === "string" ? data.model : "kokoro-82m",
+      phonemizer:
+        typeof data.phonemizer === "string" ? data.phonemizer : undefined,
+      serverUrl: baseUrl,
     };
   } catch {
     return {
       ok: false,
-      error: "Local server unreachable at 127.0.0.1:8880",
+      error: `Unreachable (${baseUrl})`,
+      serverUrl: baseUrl,
     };
   }
 }
 
-async function handleGetVoices(): Promise<VoicesResponse> {
+async function handleGetVoices(
+  msg: VoicesRequestMessage
+): Promise<VoicesResponse> {
+  const baseUrl = await resolveServerUrl(msg.serverUrl);
+  if (!isValidServerUrl(baseUrl)) {
+    return {
+      ok: false,
+      voices: [...FALLBACK_VOICES],
+      error: "Invalid server URL",
+    };
+  }
+
   try {
-    const response = await fetch(`${SERVER_BASE_URL}/voices`, {
-      method: "GET",
-      signal: AbortSignal.timeout(3000),
-    });
+    const response = await fetchWithTimeout(
+      `${baseUrl}/voices`,
+      { method: "GET" },
+      4000
+    );
 
     if (!response.ok) {
       return {
@@ -208,6 +302,14 @@ async function handleSynthesize(
   msg: SynthesizeMessage,
   sender: chrome.runtime.MessageSender
 ): Promise<SynthesizeResponse> {
+  const baseUrl = await resolveServerUrl();
+  if (!isValidServerUrl(baseUrl)) {
+    return {
+      ok: false,
+      error: `Invalid server URL: ${baseUrl}`,
+    };
+  }
+
   const controller = new AbortController();
   const sessionKey =
     msg.sessionId !== undefined
@@ -230,7 +332,7 @@ async function handleSynthesize(
   });
 
   try {
-    const response = await fetch(`${SERVER_BASE_URL}/tts/timed`, {
+    const response = await fetch(`${baseUrl}/tts/timed`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -241,7 +343,7 @@ async function handleSynthesize(
 
     // Graceful fallback if connected to an older server lacking /tts/timed
     if (response.status === 404) {
-      const legacyRes = await fetch(`${SERVER_BASE_URL}/tts`, {
+      const legacyRes = await fetch(`${baseUrl}/tts`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -311,7 +413,7 @@ async function handleSynthesize(
     }
     return {
       ok: false,
-      error: "Cannot reach TuiTTS server (127.0.0.1:8880)",
+      error: `Cannot reach TuiTTS server (${baseUrl})`,
     };
   } finally {
     if (sessionKey !== null) {
@@ -326,41 +428,31 @@ async function handleSynthesize(
   }
 }
 
-chrome.runtime.onMessage.addListener(
-  (
-    message: RuntimeRequestMessage,
-    sender: chrome.runtime.MessageSender,
-    sendResponse: (
-      response:
-        | HealthCheckResponse
-        | VoicesResponse
-        | SynthesizeResponse
-        | AbortSynthesisResponse
-    ) => void
-  ) => {
-    if (!message || typeof message !== "object" || !("type" in message)) {
-      return false;
-    }
-
-    switch (message.type) {
-      case "GET_HEALTH":
-        void handleHealthCheck().then(sendResponse);
-        return true;
-
-      case "GET_VOICES":
-        void handleGetVoices().then(sendResponse);
-        return true;
-
-      case "SYNTHESIZE":
-        void handleSynthesize(message, sender).then(sendResponse);
-        return true;
-
-      case "ABORT_SYNTHESIS":
-        sendResponse(handleAbortSession(message, sender));
-        return false;
-
-      default:
-        return false;
-    }
+addRuntimeMessageListener<
+  RuntimeRequestMessage,
+  | HealthCheckResponse
+  | VoicesResponse
+  | SynthesizeResponse
+  | AbortSynthesisResponse
+>((message, sender) => {
+  if (!message || typeof message !== "object" || !("type" in message)) {
+    return undefined;
   }
-);
+
+  switch (message.type) {
+    case "GET_HEALTH":
+      return handleHealthCheck(message);
+
+    case "GET_VOICES":
+      return handleGetVoices(message);
+
+    case "SYNTHESIZE":
+      return handleSynthesize(message, sender);
+
+    case "ABORT_SYNTHESIS":
+      return handleAbortSession(message, sender);
+
+    default:
+      return undefined;
+  }
+});

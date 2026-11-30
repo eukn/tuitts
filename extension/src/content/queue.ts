@@ -1,18 +1,25 @@
 import {
   DEFAULT_SETTINGS,
   type AbortSynthesisMessage,
+  type CodeBlockMode,
   type PlaybackSpeed,
   type SynthesizeMessage,
   type SynthesizeResponse,
   type WordTiming,
 } from "../types/messages";
+import { ext } from "../utils/ext";
 import {
   WebAudioPlayer,
   type PlaybackState,
   type VisualizerLevels,
 } from "./audio";
-import { DomHighlighter, type TimedWordRange } from "./highlighter";
-import { splitTextIntoQueueChunks } from "./splitter";
+import {
+  DomHighlighter,
+  alignSentenceWordsSelfHealing,
+  buildQueueItemsFromDom,
+  type QueueItem,
+  type TimedWordSlot,
+} from "./highlighter";
 
 const PREFETCH_AHEAD_COUNT = 2;
 const MAX_AUDIO_BUFFER_CACHE = 64;
@@ -47,12 +54,18 @@ export class SentencePlaybackQueue {
   >();
 
   private rawText = "";
-  private sentences: string[] = [];
+  private sourceRanges: Range[] = [];
+  private isWholePageSource = false;
+  private items: QueueItem[] = [];
   private currentIndex = 0;
+
   private voice: string = DEFAULT_SETTINGS.voice;
   private speed: PlaybackSpeed = DEFAULT_SETTINGS.speed;
+  private codeBlockMode: CodeBlockMode = DEFAULT_SETTINGS.codeBlockMode;
+  private serverUrl: string = DEFAULT_SETTINGS.serverUrl;
 
-  private activeTimedWords: TimedWordRange[] = [];
+  private activeIsSynthetic = false;
+  private activeTimedSlots: TimedWordSlot[] = [];
   private wordCursorHint = 0;
   private clearedNativeSelectionForSession = false;
 
@@ -91,7 +104,7 @@ export class SentencePlaybackQueue {
   }
 
   public hasContent(): boolean {
-    return this.sentences.length > 0;
+    return this.items.length > 0;
   }
 
   public getPlaybackState(): PlaybackState {
@@ -103,7 +116,7 @@ export class SentencePlaybackQueue {
   }
 
   public getSnapshot(): QueueSnapshot {
-    const total = this.sentences.length;
+    const total = this.items.length;
     return {
       index: this.currentIndex,
       total,
@@ -113,40 +126,58 @@ export class SentencePlaybackQueue {
   }
 
   /**
-   * Loads new text and its captured DOM selection Range(s) into the queue,
-   * immediately clearing any previous highlights and cancelling old prefetches.
+   * Loads new selection or page ranges into the queue, applying `codeBlockMode`
+   * and immediately clearing any previous highlights/prefetches.
    */
-  public setSelectionText(
-    text: string,
-    selectionRanges?: readonly Range[]
-  ): void {
-    const cleaned = text.trim();
+  public setSelectionSource(options: {
+    text: string;
+    selectionRanges?: readonly Range[];
+    isWholePage?: boolean;
+  }): void {
+    const cleaned = options.text.trim();
     this.cancelSessionOnly(true);
     this.rawText = cleaned;
-    this.sentences = splitTextIntoQueueChunks(cleaned);
+    this.isWholePageSource = Boolean(options.isWholePage);
+    this.sourceRanges =
+      options.selectionRanges && options.selectionRanges.length > 0
+        ? [...options.selectionRanges]
+        : DomHighlighter.cloneLiveSelectionRanges();
+
+    this.items = buildQueueItemsFromDom({
+      fallbackText: cleaned,
+      selectionRanges: this.sourceRanges,
+      codeBlockMode: this.codeBlockMode,
+      isWholePage: this.isWholePageSource,
+    });
     this.currentIndex = 0;
     this.clearedNativeSelectionForSession = false;
-
-    const ranges =
-      selectionRanges && selectionRanges.length > 0
-        ? selectionRanges
-        : DomHighlighter.cloneLiveSelectionRanges();
-    this.highlighter.prepareSelectionMap(ranges, this.sentences);
-
     this.emitQueueSnapshot();
   }
 
   /**
-   * Updates voice and/or speed. Immediately cancels in-flight prefetches for the
-   * old session; if currently active, seamlessly re-synthesizes from currentIndex
-   * while preserving the mapped DOM highlight ranges.
+   * Updates voice, speed, codeBlockMode, or serverUrl cleanly.
    */
-  public updateVoiceAndSpeed(
-    voice: string,
-    speed: PlaybackSpeed,
+  public updateSettings(
+    next: {
+      voice?: string;
+      speed?: PlaybackSpeed;
+      codeBlockMode?: CodeBlockMode;
+      serverUrl?: string;
+    },
     resumeIfPlaying: boolean
   ): void {
-    if (voice === this.voice && speed === this.speed) {
+    const nextVoice = next.voice ?? this.voice;
+    const nextSpeed = next.speed ?? this.speed;
+    const nextCodeMode = next.codeBlockMode ?? this.codeBlockMode;
+    const nextServerUrl = next.serverUrl ?? this.serverUrl;
+
+    const audioParamsChanged =
+      nextVoice !== this.voice ||
+      nextSpeed !== this.speed ||
+      nextServerUrl !== this.serverUrl;
+    const codeModeChanged = nextCodeMode !== this.codeBlockMode;
+
+    if (!audioParamsChanged && !codeModeChanged) {
       return;
     }
 
@@ -154,18 +185,36 @@ export class SentencePlaybackQueue {
       resumeIfPlaying &&
       (this.audio.getState() === "playing" || this.loadingCurrent);
 
-    this.voice = voice;
-    this.speed = speed;
+    if (nextServerUrl !== this.serverUrl) {
+      this.audioCache.clear();
+    }
+
+    this.voice = nextVoice;
+    this.speed = nextSpeed;
+    this.codeBlockMode = nextCodeMode;
+    this.serverUrl = nextServerUrl;
+
     this.cancelSessionOnly(!wasActive);
 
-    if (wasActive && this.sentences.length > 0) {
+    if (codeModeChanged && (this.rawText || this.sourceRanges.length > 0)) {
+      this.items = buildQueueItemsFromDom({
+        fallbackText: this.rawText,
+        selectionRanges: this.sourceRanges,
+        codeBlockMode: this.codeBlockMode,
+        isWholePage: this.isWholePageSource,
+      });
+      this.currentIndex = Math.min(
+        this.currentIndex,
+        Math.max(0, this.items.length - 1)
+      );
+      this.emitQueueSnapshot();
+    }
+
+    if (wasActive && this.items.length > 0) {
       void this.playSentenceAt(this.currentIndex);
     }
   }
 
-  /**
-   * Stops playback, clears all CSS Custom Highlights, and aborts in-flight requests.
-   */
   public stopAndCancelSession(): void {
     this.cancelSessionOnly(true);
     this.currentIndex = 0;
@@ -194,7 +243,7 @@ export class SentencePlaybackQueue {
       return;
     }
 
-    if (this.sentences.length === 0) {
+    if (this.items.length === 0) {
       return;
     }
 
@@ -202,7 +251,7 @@ export class SentencePlaybackQueue {
   }
 
   public async playFromStart(): Promise<void> {
-    if (this.sentences.length === 0) {
+    if (this.items.length === 0) {
       return;
     }
     this.currentIndex = 0;
@@ -211,7 +260,7 @@ export class SentencePlaybackQueue {
   }
 
   public async skipPrevious(): Promise<void> {
-    if (this.currentIndex <= 0 || this.sentences.length === 0) {
+    if (this.currentIndex <= 0 || this.items.length === 0) {
       return;
     }
     await this.playSentenceAt(this.currentIndex - 1);
@@ -219,8 +268,8 @@ export class SentencePlaybackQueue {
 
   public async skipNext(): Promise<void> {
     if (
-      this.sentences.length === 0 ||
-      this.currentIndex >= this.sentences.length - 1
+      this.items.length === 0 ||
+      this.currentIndex >= this.items.length - 1
     ) {
       return;
     }
@@ -233,27 +282,48 @@ export class SentencePlaybackQueue {
     this.navId++;
     this.setLoadingCurrent(false);
     this.audio.stop();
-    this.activeTimedWords = [];
+    this.activeIsSynthetic = false;
+    this.activeTimedSlots = [];
     this.wordCursorHint = 0;
     if (clearHighlights) {
       this.highlighter.clear();
     } else {
       this.highlighter.setActiveWord(null);
+      this.highlighter.setActiveCodeBlock(null);
     }
     this.abortBackgroundSession(previousSessionId);
   }
 
   private clearActiveHighlights(): void {
-    this.activeTimedWords = [];
+    this.activeIsSynthetic = false;
+    this.activeTimedSlots = [];
     this.wordCursorHint = 0;
     this.highlighter.clear();
   }
 
-  private activateSentenceHighlights(
-    sentenceIndex: number,
+  private stagePreviewHighlight(index: number): void {
+    const item = this.items[index];
+    if (!item) {
+      return;
+    }
+    this.activeTimedSlots = [];
+    this.highlighter.setActiveWord(null);
+    if (item.isSynthetic) {
+      this.activeIsSynthetic = true;
+      this.highlighter.setActiveSentence(null);
+      this.highlighter.setActiveCodeBlock(item.element ?? null);
+    } else {
+      this.activeIsSynthetic = false;
+      this.highlighter.setActiveCodeBlock(null);
+      this.highlighter.setActiveSentence(item.sentenceRange ?? null);
+    }
+  }
+
+  private activateItemHighlights(
+    index: number,
     words: readonly WordTiming[]
   ): void {
-    if (!this.clearedNativeSelectionForSession) {
+    if (!this.clearedNativeSelectionForSession && !this.isWholePageSource) {
       this.clearedNativeSelectionForSession = true;
       try {
         window.getSelection()?.removeAllRanges();
@@ -262,10 +332,28 @@ export class SentencePlaybackQueue {
       }
     }
 
-    const sentRange = this.highlighter.getSentenceRange(sentenceIndex);
-    this.highlighter.setActiveSentence(sentRange);
-    this.activeTimedWords = this.highlighter.alignTimedWords(
-      sentenceIndex,
+    const item = this.items[index];
+    if (!item) {
+      return;
+    }
+
+    // Synthetic item ("Code snippet."): highlight <pre> block subtly, skip word matching
+    if (item.isSynthetic) {
+      this.activeIsSynthetic = true;
+      this.activeTimedSlots = [];
+      this.wordCursorHint = 0;
+      this.highlighter.setActiveSentence(null);
+      this.highlighter.setActiveWord(null);
+      this.highlighter.setActiveCodeBlock(item.element ?? null);
+      return;
+    }
+
+    // Prose sentence: hard-reset cursor per sentence via self-healing bounded lookahead
+    this.activeIsSynthetic = false;
+    this.highlighter.setActiveCodeBlock(null);
+    this.highlighter.setActiveSentence(item.sentenceRange ?? null);
+    this.activeTimedSlots = alignSentenceWordsSelfHealing(
+      item.domWords ?? [],
       words
     );
     this.wordCursorHint = 0;
@@ -273,13 +361,16 @@ export class SentencePlaybackQueue {
   }
 
   private syncWordHighlightAtTime(elapsed: number): void {
-    const list = this.activeTimedWords;
+    if (this.activeIsSynthetic) {
+      return;
+    }
+
+    const list = this.activeTimedSlots;
     if (list.length === 0) {
       this.highlighter.setActiveWord(null);
       return;
     }
 
-    // Fast path around wordCursorHint for O(1) 60fps lookup
     const hint = this.wordCursorHint;
     if (hint >= 0 && hint < list.length) {
       const candidate = list[hint]!;
@@ -304,17 +395,16 @@ export class SentencePlaybackQueue {
       }
     }
 
-    // Binary search fallback (e.g., after pause/resume or rapid transition)
     let lo = 0;
     let hi = list.length - 1;
     let foundIdx = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
-      const item = list[mid]!;
+      const slot = list[mid]!;
       const nextStart = list[mid + 1]?.start ?? Infinity;
-      const holdEnd = Math.min(nextStart, item.end + WORD_GAP_HOLD_SEC);
+      const holdEnd = Math.min(nextStart, slot.end + WORD_GAP_HOLD_SEC);
 
-      if (elapsed < item.start) {
+      if (elapsed < slot.start) {
         hi = mid - 1;
       } else if (elapsed >= holdEnd) {
         lo = mid + 1;
@@ -340,8 +430,8 @@ export class SentencePlaybackQueue {
       type: "ABORT_SYNTHESIS",
       sessionId: targetSessionId,
     };
-    chrome.runtime.sendMessage(msg).catch(() => {
-      // Ignore if service worker is inactive
+    Promise.resolve(ext.runtime.sendMessage(msg)).catch(() => {
+      // Ignore if background worker is inactive
     });
   }
 
@@ -350,7 +440,7 @@ export class SentencePlaybackQueue {
     voice: string,
     speed: PlaybackSpeed
   ): string {
-    return `${voice}\u0000${speed}\u0000${sentence}`;
+    return `${this.serverUrl}\u0000${voice}\u0000${speed}\u0000${sentence}`;
   }
 
   private getCachedEntry(key: string): CachedSentenceEntry | undefined {
@@ -377,8 +467,8 @@ export class SentencePlaybackQueue {
   }
 
   private async playSentenceAt(index: number): Promise<void> {
-    const sentence = this.sentences[index];
-    if (!sentence) {
+    const item = this.items[index];
+    if (!item) {
       return;
     }
 
@@ -393,12 +483,12 @@ export class SentencePlaybackQueue {
     const activeNav = ++this.navId;
     const activeVoice = this.voice;
     const activeSpeed = this.speed;
-    const cacheKey = this.makeCacheKey(sentence, activeVoice, activeSpeed);
+    const cacheKey = this.makeCacheKey(item.text, activeVoice, activeSpeed);
 
     const cached = this.getCachedEntry(cacheKey);
     if (cached) {
       this.setLoadingCurrent(false);
-      this.activateSentenceHighlights(index, cached.words);
+      this.activateItemHighlights(index, cached.words);
       await this.audio.playBuffer(cached.buffer, () =>
         this.handleSentenceEnded(index, activeSession)
       );
@@ -409,14 +499,12 @@ export class SentencePlaybackQueue {
     }
 
     this.audio.stop();
-    this.activeTimedWords = [];
-    this.highlighter.setActiveWord(null);
-    this.highlighter.setActiveSentence(this.highlighter.getSentenceRange(index));
+    this.stagePreviewHighlight(index);
     this.setLoadingCurrent(true);
 
     try {
       const entry = await this.fetchAndDecodeSentence(
-        sentence,
+        item.text,
         activeVoice,
         activeSpeed,
         activeSession
@@ -427,7 +515,7 @@ export class SentencePlaybackQueue {
       }
 
       this.setLoadingCurrent(false);
-      this.activateSentenceHighlights(index, entry.words);
+      this.activateItemHighlights(index, entry.words);
       await this.audio.playBuffer(entry.buffer, () =>
         this.handleSentenceEnded(index, activeSession)
       );
@@ -445,17 +533,11 @@ export class SentencePlaybackQueue {
         return;
       }
       const message =
-        err instanceof Error
-          ? err.message
-          : "Local TTS server offline (127.0.0.1:8880)";
+        err instanceof Error ? err.message : "TTS server unreachable";
       this.onError(message);
     }
   }
 
-  /**
-   * Invoked synchronously inside AudioBufferSourceNode.onended.
-   * Advances both audio playback and sentence/word highlights gaplessly.
-   */
   private handleSentenceEnded(
     finishedIndex: number,
     expectedSession: number
@@ -465,27 +547,27 @@ export class SentencePlaybackQueue {
     }
 
     const nextIndex = finishedIndex + 1;
-    if (nextIndex >= this.sentences.length) {
+    if (nextIndex >= this.items.length) {
       this.currentIndex = 0;
       this.clearActiveHighlights();
       this.emitQueueSnapshot();
       return false;
     }
 
-    const nextSentence = this.sentences[nextIndex];
-    if (!nextSentence) {
+    const nextItem = this.items[nextIndex];
+    if (!nextItem) {
       this.clearActiveHighlights();
       return false;
     }
 
-    const key = this.makeCacheKey(nextSentence, this.voice, this.speed);
+    const key = this.makeCacheKey(nextItem.text, this.voice, this.speed);
     const prefetched = this.getCachedEntry(key);
 
     if (prefetched && this.audio.isContextRunning()) {
       this.currentIndex = nextIndex;
       this.navId++;
       this.emitQueueSnapshot();
-      this.activateSentenceHighlights(nextIndex, prefetched.words);
+      this.activateItemHighlights(nextIndex, prefetched.words);
       this.audio.playBufferImmediate(prefetched.buffer, () =>
         this.handleSentenceEnded(nextIndex, expectedSession)
       );
@@ -510,19 +592,19 @@ export class SentencePlaybackQueue {
       }
 
       const targetIdx = fromIndex + offset;
-      const sentence = this.sentences[targetIdx];
-      if (!sentence) {
+      const targetItem = this.items[targetIdx];
+      if (!targetItem) {
         return;
       }
 
-      const cacheKey = this.makeCacheKey(sentence, voice, speed);
+      const cacheKey = this.makeCacheKey(targetItem.text, voice, speed);
       if (this.audioCache.has(cacheKey)) {
         continue;
       }
 
       try {
         await this.fetchAndDecodeSentence(
-          sentence,
+          targetItem.text,
           voice,
           speed,
           expectedSession
@@ -571,7 +653,7 @@ export class SentencePlaybackQueue {
 
       let response: SynthesizeResponse | undefined;
       try {
-        response = (await chrome.runtime.sendMessage(req)) as
+        response = (await ext.runtime.sendMessage(req)) as
           | SynthesizeResponse
           | undefined;
       } catch {
@@ -586,9 +668,7 @@ export class SentencePlaybackQueue {
         if (response?.aborted) {
           throw new SynthesisCancelledError();
         }
-        throw new Error(
-          response?.error ?? "Local TTS server offline (127.0.0.1:8880)"
-        );
+        throw new Error(response?.error ?? "TTS server unreachable");
       }
 
       const buffer = await this.audio.decodeBase64Wav(response.audioBase64);

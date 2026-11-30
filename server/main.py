@@ -6,7 +6,7 @@ import os
 from typing import Any, AsyncIterator
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -24,17 +24,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="TuiTTS Local Server",
-    description="Local Kokoro-82M ONNX Text-to-Speech backend for the TuiTTS Chrome Extension.",
-    version="1.0.0",
+    description="Local Kokoro-82M ONNX Text-to-Speech backend for the TuiTTS Browser Extension.",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
+# Allow Chrome (chrome-extension://*), Firefox Desktop & Android (moz-extension://*), and direct HTTP(S) clients
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_origin_regex=r"^(chrome-extension|moz-extension|https?)://.*",
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def allow_private_network_access(request: Request, call_next: Any) -> Response:
+    response: Response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 
 class TTSRequest(BaseModel):

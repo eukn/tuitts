@@ -6,14 +6,18 @@ import {
   FALLBACK_VOICES,
   STORAGE_KEYS,
   formatSpeedLabel,
+  isCodeBlockMode,
   isPlaybackSpeed,
   loadSettings,
   nextSpeedOption,
+  normalizeServerUrl,
   saveSettings,
+  type CodeBlockMode,
   type PlaybackSpeed,
   type VoicesRequestMessage,
   type VoicesResponse,
 } from "../../types/messages";
+import { ext } from "../../utils/ext";
 import playerStyles from "./player.css";
 
 const SVG_PREV = `
@@ -55,7 +59,7 @@ const SVG_CLOSE = `
   <line x1="18" y1="6" x2="6" y2="18"></line>
 </svg>`;
 
-const VIEWPORT_MARGIN = 12;
+const VIEWPORT_MARGIN = 8;
 
 export class FloatingPillPlayer {
   private readonly hostEl: HTMLElement;
@@ -76,6 +80,8 @@ export class FloatingPillPlayer {
 
   private currentVoice: string = DEFAULT_SETTINGS.voice;
   private currentSpeed: PlaybackSpeed = DEFAULT_SETTINGS.speed;
+  private currentCodeBlockMode: CodeBlockMode = DEFAULT_SETTINGS.codeBlockMode;
+  private currentServerUrl: string = DEFAULT_SETTINGS.serverUrl;
   private voices: string[] = [...FALLBACK_VOICES];
 
   private isVisible = false;
@@ -87,6 +93,7 @@ export class FloatingPillPlayer {
   private dragOffsetX = 0;
   private dragOffsetY = 0;
   private statusTimer: number | null = null;
+  private readonly settingsReady: Promise<void>;
 
   constructor() {
     this.hostEl = document.createElement("div");
@@ -221,7 +228,7 @@ export class FloatingPillPlayer {
 
     this.populateVoiceOptions(this.voices);
     this.bindEvents();
-    void this.initializeSettingsAndVoices();
+    this.settingsReady = this.initializeSettingsAndVoices();
   }
 
   public isEventInsidePlayer(event: Event): boolean {
@@ -241,26 +248,69 @@ export class FloatingPillPlayer {
 
     if (cleaned !== this.queue.getRawText()) {
       this.clearStatus();
-      this.queue.setSelectionText(cleaned, selectionRanges);
+      this.queue.setSelectionSource({
+        text: cleaned,
+        selectionRanges,
+        isWholePage: false,
+      });
     }
 
-    this.showPill();
+    if (this.queue.hasContent()) {
+      this.showPill();
+    }
   }
 
   public async readTextImmediately(
     text: string,
     selectionRanges?: readonly Range[]
-  ): Promise<void> {
+  ): Promise<boolean> {
     const cleaned = text.trim();
     if (!cleaned) {
-      return;
+      return false;
+    }
+
+    await this.settingsReady;
+    this.ensureMounted();
+    this.clearStatus();
+    this.queue.setSelectionSource({
+      text: cleaned,
+      selectionRanges,
+      isWholePage: false,
+    });
+
+    if (!this.queue.hasContent()) {
+      this.showPill();
+      this.showStatus("Selection contains only skipped code blocks", "info");
+      return false;
+    }
+
+    this.showPill();
+    void this.queue.playFromStart();
+    return true;
+  }
+
+  public async readReadablePageImmediately(): Promise<boolean> {
+    await this.settingsReady;
+    const { text, ranges } = DomHighlighter.buildReadablePageRange();
+    if (!text) {
+      return false;
     }
 
     this.ensureMounted();
     this.clearStatus();
-    this.queue.setSelectionText(cleaned, selectionRanges);
+    this.queue.setSelectionSource({
+      text,
+      selectionRanges: ranges,
+      isWholePage: true,
+    });
+
+    if (!this.queue.hasContent()) {
+      return false;
+    }
+
     this.showPill();
-    await this.queue.playFromStart();
+    void this.queue.playFromStart();
+    return true;
   }
 
   private ensureMounted(): void {
@@ -298,17 +348,17 @@ export class FloatingPillPlayer {
 
   private dockBottomCenter(): void {
     const rect = this.wrapperEl.getBoundingClientRect();
-    const width = rect.width || 370;
-    const height = rect.height || 40;
+    const width = rect.width || Math.min(360, window.innerWidth - 16);
+    const height = rect.height || 42;
     const x = Math.round((window.innerWidth - width) / 2);
-    const y = Math.round(window.innerHeight - height - 24);
+    const y = Math.round(window.innerHeight - height - 20);
     this.applyClampedPosition(x, y);
   }
 
   private applyClampedPosition(x: number, y: number): void {
     const rect = this.wrapperEl.getBoundingClientRect();
-    const width = rect.width || 370;
-    const height = rect.height || 40;
+    const width = rect.width || Math.min(360, window.innerWidth - 16);
+    const height = rect.height || 42;
 
     const maxX = Math.max(
       VIEWPORT_MARGIN,
@@ -330,16 +380,26 @@ export class FloatingPillPlayer {
     const settings = await loadSettings();
     this.currentVoice = settings.voice;
     this.currentSpeed = settings.speed;
+    this.currentCodeBlockMode = settings.codeBlockMode;
+    this.currentServerUrl = settings.serverUrl;
     this.speedBtn.textContent = formatSpeedLabel(this.currentSpeed);
-    this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, false);
+    this.queue.updateSettings(
+      {
+        voice: this.currentVoice,
+        speed: this.currentSpeed,
+        codeBlockMode: this.currentCodeBlockMode,
+        serverUrl: this.currentServerUrl,
+      },
+      false
+    );
     this.populateVoiceOptions(this.voices);
-    await this.refreshVoicesFromServer();
+    void this.refreshVoicesFromServer();
   }
 
   private async refreshVoicesFromServer(): Promise<void> {
     try {
       const req: VoicesRequestMessage = { type: "GET_VOICES" };
-      const res = (await chrome.runtime.sendMessage(req)) as
+      const res = (await ext.runtime.sendMessage(req)) as
         | VoicesResponse
         | undefined;
       if (res && Array.isArray(res.voices) && res.voices.length > 0) {
@@ -374,6 +434,12 @@ export class FloatingPillPlayer {
     this.wrapperEl.addEventListener("mouseup", (e) => {
       e.stopPropagation();
     });
+    this.wrapperEl.addEventListener("touchstart", (e) => {
+      e.stopPropagation();
+    }, { passive: true });
+    this.wrapperEl.addEventListener("touchend", (e) => {
+      e.stopPropagation();
+    }, { passive: true });
 
     this.prevBtn.addEventListener("click", () => {
       this.clearStatus();
@@ -393,7 +459,7 @@ export class FloatingPillPlayer {
       this.currentSpeed = nextSpeedOption(this.currentSpeed);
       this.speedBtn.textContent = formatSpeedLabel(this.currentSpeed);
       void saveSettings({ speed: this.currentSpeed });
-      this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, true);
+      this.queue.updateSettings({ speed: this.currentSpeed }, true);
     });
 
     this.voiceSelect.addEventListener("change", () => {
@@ -403,16 +469,16 @@ export class FloatingPillPlayer {
       }
       this.currentVoice = nextVoice;
       void saveSettings({ voice: this.currentVoice });
-      this.queue.updateVoiceAndSpeed(this.currentVoice, this.currentSpeed, true);
+      this.queue.updateSettings({ voice: this.currentVoice }, true);
     });
 
     this.closeBtn.addEventListener("click", () => {
       this.close();
     });
 
-    // Draggable pill handling
+    // Draggable pill handling (mouse & touch)
     this.pillEl.addEventListener("pointerdown", (e: PointerEvent) => {
-      if (e.button !== 0) {
+      if (e.button !== 0 && e.pointerType === "mouse") {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -466,7 +532,7 @@ export class FloatingPillPlayer {
       }
     });
 
-    chrome.storage.onChanged.addListener((changes, areaName) => {
+    ext.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "local") {
         return;
       }
@@ -494,10 +560,34 @@ export class FloatingPillPlayer {
         updated = true;
       }
 
+      const codeModeChange = changes[STORAGE_KEYS.CODE_BLOCK_MODE];
+      if (
+        codeModeChange &&
+        isCodeBlockMode(codeModeChange.newValue) &&
+        codeModeChange.newValue !== this.currentCodeBlockMode
+      ) {
+        this.currentCodeBlockMode = codeModeChange.newValue;
+        updated = true;
+      }
+
+      const serverUrlChange = changes[STORAGE_KEYS.SERVER_URL];
+      if (serverUrlChange && typeof serverUrlChange.newValue === "string") {
+        const normalized = normalizeServerUrl(serverUrlChange.newValue);
+        if (normalized !== this.currentServerUrl) {
+          this.currentServerUrl = normalized;
+          updated = true;
+          void this.refreshVoicesFromServer();
+        }
+      }
+
       if (updated) {
-        this.queue.updateVoiceAndSpeed(
-          this.currentVoice,
-          this.currentSpeed,
+        this.queue.updateSettings(
+          {
+            voice: this.currentVoice,
+            speed: this.currentSpeed,
+            codeBlockMode: this.currentCodeBlockMode,
+            serverUrl: this.currentServerUrl,
+          },
           true
         );
       }
@@ -512,7 +602,11 @@ export class FloatingPillPlayer {
       const liveSelection = window.getSelection()?.toString().trim();
       if (liveSelection && liveSelection !== this.queue.getRawText()) {
         const liveRanges = DomHighlighter.cloneLiveSelectionRanges();
-        this.queue.setSelectionText(liveSelection, liveRanges);
+        this.queue.setSelectionSource({
+          text: liveSelection,
+          selectionRanges: liveRanges,
+          isWholePage: false,
+        });
       }
 
       if (!this.queue.hasContent()) {

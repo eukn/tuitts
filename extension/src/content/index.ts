@@ -1,10 +1,12 @@
-import type { TabMessage } from "../types/messages";
+import type { TabActionResponse, TabMessage } from "../types/messages";
+import { addRuntimeMessageListener } from "../utils/ext";
 import { DomHighlighter } from "./highlighter";
 import { FloatingPillPlayer } from "./ui/player";
 
 let playerInstance: FloatingPillPlayer | null = null;
 let cachedSelectionText = "";
 let cachedSelectionRanges: Range[] = [];
+let selectionDebounceTimer: number | null = null;
 
 function getPlayer(): FloatingPillPlayer {
   if (!playerInstance) {
@@ -50,10 +52,15 @@ function handleTextSelectionEvent(event: Event): void {
       return;
     }
     getPlayer().stageSelectedText(text, ranges);
-  }, 15);
+  }, 25);
 }
 
 document.addEventListener("mouseup", handleTextSelectionEvent, {
+  passive: true,
+});
+
+// Mobile touch selection support (Firefox Android / IronFox)
+document.addEventListener("touchend", handleTextSelectionEvent, {
   passive: true,
 });
 
@@ -62,6 +69,22 @@ document.addEventListener("keyup", (event: KeyboardEvent) => {
     handleTextSelectionEvent(event);
   }
 });
+
+// Keep cached selection ranges fresh when adjusting mobile selection handles
+document.addEventListener(
+  "selectionchange",
+  () => {
+    if (selectionDebounceTimer !== null) {
+      window.clearTimeout(selectionDebounceTimer);
+    }
+    selectionDebounceTimer = window.setTimeout(() => {
+      if (!isEditableElement(document.activeElement)) {
+        snapshotLiveSelection();
+      }
+    }, 80);
+  },
+  { passive: true }
+);
 
 // Capture selection right before context menu opens so ranges remain intact
 document.addEventListener(
@@ -77,22 +100,60 @@ document.addEventListener(
   { passive: true }
 );
 
-chrome.runtime.onMessage.addListener((message: TabMessage) => {
-  if (
-    message &&
-    typeof message === "object" &&
-    message.type === "CONTEXT_MENU_READ" &&
-    typeof message.text === "string"
-  ) {
-    const cleaned = message.text.trim();
-    const live = snapshotLiveSelection();
-    const ranges =
-      live.text === cleaned && live.ranges.length > 0
-        ? live.ranges
-        : cachedSelectionText === cleaned
-          ? cachedSelectionRanges
-          : live.ranges;
-
-    void getPlayer().readTextImmediately(cleaned, ranges);
+addRuntimeMessageListener<TabMessage, TabActionResponse>((message) => {
+  if (!message || typeof message !== "object" || !("type" in message)) {
+    return undefined;
   }
+
+  if (message.type === "CONTEXT_MENU_READ") {
+    return (async (): Promise<TabActionResponse> => {
+      const cleaned = message.text.trim();
+      const live = snapshotLiveSelection();
+      const ranges =
+        live.text === cleaned && live.ranges.length > 0
+          ? live.ranges
+          : cachedSelectionText === cleaned
+            ? cachedSelectionRanges
+            : live.ranges;
+
+      const ok = await getPlayer().readTextImmediately(cleaned, ranges);
+      return ok
+        ? { ok: true }
+        : { ok: false, error: "Nothing speakable selected." };
+    })();
+  }
+
+  if (message.type === "POPUP_READ_SELECTION") {
+    return (async (): Promise<TabActionResponse> => {
+      const live = snapshotLiveSelection();
+      const text = live.text || cachedSelectionText;
+      const ranges =
+        live.text && live.ranges.length > 0
+          ? live.ranges
+          : cachedSelectionRanges;
+
+      if (!text) {
+        return {
+          ok: false,
+          error: "Select text on the page first, or tap Read Page.",
+        };
+      }
+
+      const started = await getPlayer().readTextImmediately(text, ranges);
+      return started
+        ? { ok: true }
+        : { ok: false, error: "Selected block contains no speakable text." };
+    })();
+  }
+
+  if (message.type === "POPUP_READ_PAGE") {
+    return (async (): Promise<TabActionResponse> => {
+      const started = await getPlayer().readReadablePageImmediately();
+      return started
+        ? { ok: true }
+        : { ok: false, error: "No readable article content found on this page." };
+    })();
+  }
+
+  return undefined;
 });

@@ -1,13 +1,38 @@
 import * as esbuild from "esbuild";
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateSync } from "node:zlib";
+import { deflateRawSync, deflateSync } from "node:zlib";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const distDir = resolve(__dirname, "dist");
+const distRoot = resolve(__dirname, "dist");
 const iconsSrcDir = resolve(__dirname, "icons");
-const iconsDistDir = resolve(distDir, "icons");
+
+const crcTable = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) {
+    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  crcTable[n] = c >>> 0;
+}
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
 
 /**
  * Generates a clean-room flat Tokyo Night PNG icon (5-bar waveform) using
@@ -37,7 +62,7 @@ function generateIconPng(size) {
 
   for (let y = 0; y < size; y++) {
     const rowOffset = y * (1 + size * 4);
-    raw[rowOffset] = 0; // PNG filter type 0 (None)
+    raw[rowOffset] = 0;
 
     for (let x = 0; x < size; x++) {
       const pxOffset = rowOffset + 1 + x * 4;
@@ -55,7 +80,13 @@ function generateIconPng(size) {
         y >= 1 &&
         x < size - 1 &&
         y < size - 1 &&
-        insideRoundedRect(x - 1, y - 1, size - 2, size - 2, Math.max(1, radius - 1));
+        insideRoundedRect(
+          x - 1,
+          y - 1,
+          size - 2,
+          size - 2,
+          Math.max(1, radius - 1)
+        );
 
       let color = isInner ? bg : border;
 
@@ -78,23 +109,6 @@ function generateIconPng(size) {
     }
   }
 
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    crcTable[n] = c >>> 0;
-  }
-
-  function crc32(buf) {
-    let c = 0xffffffff;
-    for (let i = 0; i < buf.length; i++) {
-      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-    }
-    return (c ^ 0xffffffff) >>> 0;
-  }
-
   function pngChunk(type, data) {
     const typeBuf = Buffer.from(type, "ascii");
     const lenBuf = Buffer.alloc(4);
@@ -109,8 +123,8 @@ function generateIconPng(size) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);
   ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -124,69 +138,204 @@ function generateIconPng(size) {
   ]);
 }
 
-async function build() {
-  rmSync(distDir, { recursive: true, force: true });
-  mkdirSync(resolve(distDir, "background"), { recursive: true });
-  mkdirSync(resolve(distDir, "content"), { recursive: true });
-  mkdirSync(resolve(distDir, "popup"), { recursive: true });
+function ensureSourceIcons() {
   mkdirSync(iconsSrcDir, { recursive: true });
-  mkdirSync(iconsDistDir, { recursive: true });
-
-  // Ensure clean-room icons exist in ./icons/ and copy to ./dist/icons/
   for (const size of [16, 32, 48, 128]) {
-    const iconName = `icon-${size}.png`;
-    const srcIcon = resolve(iconsSrcDir, iconName);
+    const srcIcon = resolve(iconsSrcDir, `icon-${size}.png`);
     if (!existsSync(srcIcon)) {
       writeFileSync(srcIcon, generateIconPng(size));
     }
-    copyFileSync(srcIcon, resolve(iconsDistDir, iconName));
+  }
+}
+
+async function buildTarget(target) {
+  const targetDir = resolve(distRoot, target);
+  const manifestSrc =
+    target === "firefox"
+      ? resolve(__dirname, "manifest.firefox.json")
+      : resolve(__dirname, "manifest.chrome.json");
+
+  rmSync(targetDir, { recursive: true, force: true });
+  mkdirSync(resolve(targetDir, "content"), { recursive: true });
+  mkdirSync(resolve(targetDir, "popup"), { recursive: true });
+  mkdirSync(resolve(targetDir, "icons"), { recursive: true });
+
+  ensureSourceIcons();
+  for (const size of [16, 32, 48, 128]) {
+    const iconName = `icon-${size}.png`;
+    copyFileSync(
+      resolve(iconsSrcDir, iconName),
+      resolve(targetDir, "icons", iconName)
+    );
   }
 
-  // Bundle Background Service Worker (ESM for MV3 module service worker)
+  const browserTarget = target === "firefox" ? "firefox140" : "chrome120";
+  const swFormat = target === "firefox" ? "iife" : "esm";
+
+  // Bundle Background Script -> sw.js
   await esbuild.build({
     entryPoints: [resolve(__dirname, "src/background/sw.ts")],
-    outfile: resolve(distDir, "background/sw.js"),
+    outfile: resolve(targetDir, "sw.js"),
     bundle: true,
-    format: "esm",
-    target: "chrome120",
+    format: swFormat,
+    target: browserTarget,
     platform: "browser",
     logLevel: "info",
   });
 
-  // Bundle Content Script (IIFE for MV3 content_scripts, inline Shadow DOM CSS)
+  // Bundle Content Script -> content/index.js
   await esbuild.build({
     entryPoints: [resolve(__dirname, "src/content/index.ts")],
-    outfile: resolve(distDir, "content/index.js"),
+    outfile: resolve(targetDir, "content/index.js"),
     bundle: true,
     format: "iife",
-    target: "chrome120",
+    target: browserTarget,
     platform: "browser",
     loader: { ".css": "text" },
     logLevel: "info",
   });
 
-  // Bundle Popup Script
+  // Bundle Popup Script -> popup/popup.js
   await esbuild.build({
     entryPoints: [resolve(__dirname, "src/popup/popup.ts")],
-    outfile: resolve(distDir, "popup/popup.js"),
+    outfile: resolve(targetDir, "popup/popup.js"),
     bundle: true,
     format: "iife",
-    target: "chrome120",
+    target: browserTarget,
     platform: "browser",
     logLevel: "info",
   });
 
-  // Copy static manifest & popup HTML
-  copyFileSync(resolve(__dirname, "manifest.json"), resolve(distDir, "manifest.json"));
+  copyFileSync(manifestSrc, resolve(targetDir, "manifest.json"));
   copyFileSync(
     resolve(__dirname, "src/popup/popup.html"),
-    resolve(distDir, "popup/popup.html")
+    resolve(targetDir, "popup/popup.html")
   );
 
-  console.log("TuiTTS unpacked extension built successfully in ./dist/");
+  console.log(`Built ${target} extension in ./dist/${target}/`);
 }
 
-build().catch((err) => {
+function collectFilesRecursively(baseDir, currentDir = baseDir) {
+  const entries = readdirSync(currentDir).sort();
+  const files = [];
+  for (const name of entries) {
+    const fullPath = resolve(currentDir, name);
+    const st = statSync(fullPath);
+    if (st.isDirectory()) {
+      files.push(...collectFilesRecursively(baseDir, fullPath));
+    } else if (st.isFile()) {
+      const relPosix = relative(baseDir, fullPath).split(sep).join(posix.sep);
+      files.push({ fullPath, relPosix });
+    }
+  }
+  return files;
+}
+
+/**
+ * Pure Node.js PKZIP archive generator so `npm run package:firefox` produces a
+ * root-level WebExtension archive (manifest.json at archive root) on any OS.
+ */
+function createZipFromDirectory(sourceDir, outZipPath) {
+  const files = collectFilesRecursively(sourceDir);
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  const dosTime = 12 << 11; // 12:00:00
+  const dosDate = ((2026 - 1980) << 9) | (11 << 5) | 29;
+
+  for (const file of files) {
+    const rawData = readFileSync(file.fullPath);
+    const deflated = deflateRawSync(rawData, { level: 9 });
+    const useDeflate = deflated.length < rawData.length;
+    const compMethod = useDeflate ? 8 : 0;
+    const compData = useDeflate ? deflated : rawData;
+    const fileCrc = crc32(rawData);
+    const nameBuf = Buffer.from(file.relPosix, "utf8");
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
+    localHeader.writeUInt16LE(20, 4); // Version needed (2.0)
+    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    localHeader.writeUInt16LE(compMethod, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(fileCrc, 14);
+    localHeader.writeUInt32LE(compData.length, 18);
+    localHeader.writeUInt32LE(rawData.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // Extra field length
+
+    localParts.push(localHeader, nameBuf, compData);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0); // Central directory signature
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // Made by Unix 2.0
+    centralHeader.writeUInt16LE(20, 6); // Version needed 2.0
+    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    centralHeader.writeUInt16LE(compMethod, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(fileCrc, 16);
+    centralHeader.writeUInt32LE(compData.length, 20);
+    centralHeader.writeUInt32LE(rawData.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // Extra length
+    centralHeader.writeUInt16LE(0, 32); // Comment length
+    centralHeader.writeUInt16LE(0, 34); // Disk number
+    centralHeader.writeUInt16LE(0, 36); // Internal attrs
+    centralHeader.writeUInt32LE((0o100644 << 16) >>> 0, 38); // External Unix 0644
+    centralHeader.writeUInt32LE(offset, 42); // Relative offset of local header
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compData.length;
+  }
+
+  const centralBuffer = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuffer.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  mkdirSync(dirname(outZipPath), { recursive: true });
+  writeFileSync(
+    outZipPath,
+    Buffer.concat([...localParts, centralBuffer, eocd])
+  );
+  console.log(
+    `Packaged Firefox extension (${files.length} files) -> ${outZipPath}`
+  );
+}
+
+async function main() {
+  const mode = process.argv[2] || "all";
+
+  if (mode === "chrome") {
+    await buildTarget("chrome");
+  } else if (mode === "firefox") {
+    await buildTarget("firefox");
+  } else if (mode === "package-firefox") {
+    await buildTarget("firefox");
+    createZipFromDirectory(
+      resolve(distRoot, "firefox"),
+      resolve(distRoot, "tuitts-firefox.zip")
+    );
+  } else if (mode === "all") {
+    await buildTarget("chrome");
+    await buildTarget("firefox");
+  } else {
+    throw new Error(
+      `Unknown build mode '${mode}'. Expected: all, chrome, firefox, or package-firefox`
+    );
+  }
+}
+
+main().catch((err) => {
   console.error("Build failed:", err);
   process.exit(1);
 });
