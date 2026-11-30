@@ -14,6 +14,19 @@ from tts_engine import get_tts_engine, load_server_env
 
 load_server_env()
 
+DEFAULT_SPEED_SCALE = 0.88
+
+
+def resolve_effective_speed(requested_speed: float) -> float:
+    raw_scale = os.getenv("TUITTS_SPEED_SCALE", str(DEFAULT_SPEED_SCALE)).strip()
+    try:
+        scale = float(raw_scale)
+        if scale <= 0:
+            scale = DEFAULT_SPEED_SCALE
+    except ValueError:
+        scale = DEFAULT_SPEED_SCALE
+    return max(0.5, min(2.0, requested_speed * scale))
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -25,7 +38,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="TuiTTS Local Server",
     description="Local Kokoro-82M ONNX Text-to-Speech backend for the TuiTTS Browser Extension.",
-    version="1.1.0",
+    version="1.1.3",
     lifespan=lifespan,
 )
 
@@ -72,11 +85,12 @@ def list_voices() -> list[str]:
 @app.post("/tts")
 def synthesize_speech(payload: TTSRequest) -> Response:
     engine = get_tts_engine()
+    effective_speed = resolve_effective_speed(payload.speed)
     try:
         wav_buffer = engine.synthesize(
             text=payload.text,
             voice=payload.voice,
-            speed=payload.speed,
+            speed=effective_speed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -99,11 +113,12 @@ def synthesize_speech(payload: TTSRequest) -> Response:
 @app.post("/tts/timed")
 def synthesize_speech_timed(payload: TTSRequest) -> dict[str, Any]:
     engine = get_tts_engine()
+    effective_speed = resolve_effective_speed(payload.speed)
     try:
         wav_bytes, words = engine.synthesize_timed(
             text=payload.text,
             voice=payload.voice,
-            speed=payload.speed,
+            speed=effective_speed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

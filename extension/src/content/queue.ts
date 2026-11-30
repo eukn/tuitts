@@ -24,6 +24,8 @@ import {
 const PREFETCH_AHEAD_COUNT = 2;
 const MAX_AUDIO_BUFFER_CACHE = 64;
 const WORD_GAP_HOLD_SEC = 0.06;
+const BASE_INTER_SENTENCE_PAUSE_MS = 220;
+const RESTING_LEVELS: VisualizerLevels = [0.18, 0.18, 0.18, 0.18, 0.18];
 
 interface CachedSentenceEntry {
   buffer: AudioBuffer;
@@ -69,6 +71,12 @@ export class SentencePlaybackQueue {
   private wordCursorHint = 0;
   private clearedNativeSelectionForSession = false;
 
+  private effectiveState: PlaybackState = "idle";
+  private interSentenceTimer: number | null = null;
+  private interSentenceAbort: AbortController | null = null;
+  private isInInterSentenceGap = false;
+  private pausedBetweenSentences = false;
+
   private sessionId = 0;
   private navId = 0;
   private loadingCurrent = false;
@@ -93,10 +101,39 @@ export class SentencePlaybackQueue {
     this.onError = options.onError;
 
     this.audio = new WebAudioPlayer({
-      onStateChange: (state) => this.onStateChange(state),
+      onStateChange: (rawState) => this.handleUnderlyingAudioState(rawState),
       onVisualizerUpdate: (levels) => this.onVisualizerUpdate(levels),
       onPlaybackTick: (elapsed) => this.syncWordHighlightAtTime(elapsed),
     });
+  }
+
+  private handleUnderlyingAudioState(rawState: PlaybackState): void {
+    if (rawState === "idle" && this.isInInterSentenceGap) {
+      return;
+    }
+    if (rawState === "idle" && this.pausedBetweenSentences) {
+      return;
+    }
+    this.setEffectiveState(rawState);
+  }
+
+  private setEffectiveState(next: PlaybackState): void {
+    if (this.effectiveState !== next) {
+      this.effectiveState = next;
+      this.onStateChange(next);
+    }
+  }
+
+  private cancelInterSentencePause(): void {
+    if (this.interSentenceTimer !== null) {
+      window.clearTimeout(this.interSentenceTimer);
+      this.interSentenceTimer = null;
+    }
+    if (this.interSentenceAbort !== null) {
+      this.interSentenceAbort.abort();
+      this.interSentenceAbort = null;
+    }
+    this.isInInterSentenceGap = false;
   }
 
   public getRawText(): string {
@@ -108,7 +145,7 @@ export class SentencePlaybackQueue {
   }
 
   public getPlaybackState(): PlaybackState {
-    return this.audio.getState();
+    return this.effectiveState;
   }
 
   public isLoadingCurrentSentence(): boolean {
@@ -127,7 +164,7 @@ export class SentencePlaybackQueue {
 
   /**
    * Loads new selection or page ranges into the queue, applying `codeBlockMode`
-   * and immediately clearing any previous highlights/prefetches.
+   * and immediately clearing any previous highlights, timers, and prefetches.
    */
   public setSelectionSource(options: {
     text: string;
@@ -183,7 +220,7 @@ export class SentencePlaybackQueue {
 
     const wasActive =
       resumeIfPlaying &&
-      (this.audio.getState() === "playing" || this.loadingCurrent);
+      (this.effectiveState === "playing" || this.loadingCurrent);
 
     if (nextServerUrl !== this.serverUrl) {
       this.audioCache.clear();
@@ -223,21 +260,37 @@ export class SentencePlaybackQueue {
 
   public async togglePlayPause(): Promise<void> {
     if (this.loadingCurrent) {
+      this.cancelInterSentencePause();
+      this.pausedBetweenSentences = false;
       this.navId++;
       this.setLoadingCurrent(false);
       this.audio.stop();
+      this.setEffectiveState("idle");
       this.clearActiveHighlights();
       return;
     }
 
-    const state = this.audio.getState();
-    if (state === "playing") {
+    if (this.effectiveState === "playing") {
       this.navId++;
+      if (this.isInInterSentenceGap) {
+        // User clicked Pause during the inter-sentence pause: cancel timer instantly
+        this.cancelInterSentencePause();
+        this.pausedBetweenSentences = true;
+        this.stagePreviewHighlight(this.currentIndex);
+        this.onVisualizerUpdate([...RESTING_LEVELS] as VisualizerLevels);
+        this.setEffectiveState("paused");
+        return;
+      }
       this.audio.pause();
       return;
     }
 
-    if (state === "paused") {
+    if (this.effectiveState === "paused") {
+      if (this.pausedBetweenSentences) {
+        this.pausedBetweenSentences = false;
+        await this.playSentenceAt(this.currentIndex);
+        return;
+      }
       await this.audio.resume();
       void this.prefetchLookahead(this.currentIndex, this.sessionId);
       return;
@@ -251,6 +304,8 @@ export class SentencePlaybackQueue {
   }
 
   public async playFromStart(): Promise<void> {
+    this.cancelInterSentencePause();
+    this.pausedBetweenSentences = false;
     if (this.items.length === 0) {
       return;
     }
@@ -260,6 +315,8 @@ export class SentencePlaybackQueue {
   }
 
   public async skipPrevious(): Promise<void> {
+    this.cancelInterSentencePause();
+    this.pausedBetweenSentences = false;
     if (this.currentIndex <= 0 || this.items.length === 0) {
       return;
     }
@@ -267,6 +324,8 @@ export class SentencePlaybackQueue {
   }
 
   public async skipNext(): Promise<void> {
+    this.cancelInterSentencePause();
+    this.pausedBetweenSentences = false;
     if (
       this.items.length === 0 ||
       this.currentIndex >= this.items.length - 1
@@ -277,11 +336,14 @@ export class SentencePlaybackQueue {
   }
 
   private cancelSessionOnly(clearHighlights: boolean): void {
+    this.cancelInterSentencePause();
+    this.pausedBetweenSentences = false;
     const previousSessionId = this.sessionId;
     this.sessionId++;
     this.navId++;
     this.setLoadingCurrent(false);
     this.audio.stop();
+    this.setEffectiveState("idle");
     this.activeIsSynthetic = false;
     this.activeTimedSlots = [];
     this.wordCursorHint = 0;
@@ -337,7 +399,6 @@ export class SentencePlaybackQueue {
       return;
     }
 
-    // Synthetic item ("Code snippet."): highlight <pre> block subtly, skip word matching
     if (item.isSynthetic) {
       this.activeIsSynthetic = true;
       this.activeTimedSlots = [];
@@ -348,7 +409,6 @@ export class SentencePlaybackQueue {
       return;
     }
 
-    // Prose sentence: hard-reset cursor per sentence via self-healing bounded lookahead
     this.activeIsSynthetic = false;
     this.highlighter.setActiveCodeBlock(null);
     this.highlighter.setActiveSentence(item.sentenceRange ?? null);
@@ -467,6 +527,9 @@ export class SentencePlaybackQueue {
   }
 
   private async playSentenceAt(index: number): Promise<void> {
+    this.cancelInterSentencePause();
+    this.pausedBetweenSentences = false;
+
     const item = this.items[index];
     if (!item) {
       return;
@@ -528,6 +591,7 @@ export class SentencePlaybackQueue {
         return;
       }
       this.setLoadingCurrent(false);
+      this.setEffectiveState("idle");
       this.clearActiveHighlights();
       if (err instanceof SynthesisCancelledError) {
         return;
@@ -538,6 +602,11 @@ export class SentencePlaybackQueue {
     }
   }
 
+  /**
+   * Invoked when a queued sentence finishes playing naturally.
+   * Applies a cancellable, speed-scaled inter-sentence pause before advancing
+   * (never added before sentence 0 or after the final sentence).
+   */
   private handleSentenceEnded(
     finishedIndex: number,
     expectedSession: number
@@ -547,7 +616,10 @@ export class SentencePlaybackQueue {
     }
 
     const nextIndex = finishedIndex + 1;
+    // No trailing pause after the final sentence
     if (nextIndex >= this.items.length) {
+      this.cancelInterSentencePause();
+      this.pausedBetweenSentences = false;
       this.currentIndex = 0;
       this.clearActiveHighlights();
       this.emitQueueSnapshot();
@@ -560,23 +632,55 @@ export class SentencePlaybackQueue {
       return false;
     }
 
-    const key = this.makeCacheKey(nextItem.text, this.voice, this.speed);
-    const prefetched = this.getCachedEntry(key);
+    this.cancelInterSentencePause();
+    this.currentIndex = nextIndex;
+    this.emitQueueSnapshot();
 
-    if (prefetched && this.audio.isContextRunning()) {
-      this.currentIndex = nextIndex;
-      this.navId++;
-      this.emitQueueSnapshot();
-      this.activateItemHighlights(nextIndex, prefetched.words);
-      this.audio.playBufferImmediate(prefetched.buffer, () =>
-        this.handleSentenceEnded(nextIndex, expectedSession)
-      );
-      void this.prefetchLookahead(nextIndex, expectedSession);
-      return true;
-    }
+    // Clear the completed sentence's active word highlight during the breath
+    this.highlighter.setActiveWord(null);
+    this.onVisualizerUpdate([...RESTING_LEVELS] as VisualizerLevels);
 
-    void this.playSentenceAt(nextIndex);
-    return false;
+    // Start prefetching ahead immediately while the inter-sentence pause runs
+    void this.prefetchLookahead(nextIndex, expectedSession);
+
+    const currentSpeed = this.speed;
+    const pauseMs = Math.round(
+      BASE_INTER_SENTENCE_PAUSE_MS / Math.max(0.5, currentSpeed)
+    );
+
+    const abortCtrl = new AbortController();
+    this.interSentenceAbort = abortCtrl;
+    this.isInInterSentenceGap = true;
+    this.setEffectiveState("playing");
+
+    const scheduledNav = ++this.navId;
+
+    this.interSentenceTimer = window.setTimeout(() => {
+      if (
+        abortCtrl.signal.aborted ||
+        expectedSession !== this.sessionId ||
+        scheduledNav !== this.navId
+      ) {
+        return;
+      }
+
+      this.cancelInterSentencePause();
+
+      const key = this.makeCacheKey(nextItem.text, this.voice, this.speed);
+      const prefetched = this.getCachedEntry(key);
+
+      if (prefetched && this.audio.isContextRunning()) {
+        this.activateItemHighlights(nextIndex, prefetched.words);
+        this.audio.playBufferImmediate(prefetched.buffer, () =>
+          this.handleSentenceEnded(nextIndex, expectedSession)
+        );
+        return;
+      }
+
+      void this.playSentenceAt(nextIndex);
+    }, pauseMs);
+
+    return true;
   }
 
   private async prefetchLookahead(
